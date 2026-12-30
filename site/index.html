@@ -61,10 +61,10 @@ header nav a:hover { text-decoration: underline; }
 .ask-for { background: linear-gradient(#0b6a7c, var(--deep)); color: var(--foam); }
 .ask-for .wrap { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(32px, 6vw, 88px); }
 .ask-for p { margin-top: 18px; max-width: 30em; }
-.times { list-style: none; padding: 0; display: grid; gap: 17px; }
-.times div { display: flex; justify-content: space-between; gap: 16px; }
-.times b { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.times span.len { display: block; height: 7px; margin-top: 7px; border-radius: 4px; background: var(--buoy); }
+.asks { list-style: none; padding: 0; }
+.asks li { display: flex; justify-content: space-between; align-items: baseline; gap: 20px; padding: 13px 0; border-bottom: 1px solid rgba(232, 246, 243, 0.18); }
+.asks li:first-child { padding-top: 0; }
+.asks b { font-weight: 600; color: #ffc79e; white-space: nowrap; }
 
 .modes { background: linear-gradient(var(--deep), #063648); color: var(--foam); }
 .modes p.lead { margin-top: 18px; max-width: 38em; }
@@ -159,17 +159,16 @@ footer span { margin-right: auto; }
     <p>Things nearby and general questions go to the web. A follow-up such as “make it shorter” continues the task before.</p>
   </div>
   <div>
-    <ul class="times">
-      <li><div><span>Close Calculator</span><b>2 s</b></div><span class="len" style="width:7%"></span></li>
-      <li><div><span>Open Calculator and work out 12 × 7</span><b>6 s</b></div><span class="len" style="width:21%"></span></li>
-      <li><div><span>Write a short text about rain in TextEdit</span><b>11 s</b></div><span class="len" style="width:38%"></span></li>
-      <li><div><span>What events are happening around me?</span><b>13 s</b></div><span class="len" style="width:45%"></span></li>
-      <li><div><span>Open the Displays settings</span><b>16 s</b></div><span class="len" style="width:55%"></span></li>
-      <li><div><span>Look up “brisk” in Dictionary</span><b>21 s</b></div><span class="len" style="width:72%"></span></li>
-      <li><div><span>Who won the World Cup in 2022?</span><b>21 s</b></div><span class="len" style="width:72%"></span></li>
-      <li><div><span>Search for the weather in Tokyo</span><b>29 s</b></div><span class="len" style="width:100%"></span></li>
+    <ul class="asks">
+      <li><span>Open Calculator and work out 12 × 7</span><b>Calculator</b></li>
+      <li><span>Write a short text about rain</span><b>TextEdit</b></li>
+      <li><span>Show the Applications folder</span><b>Finder</b></li>
+      <li><span>Open the Displays settings</span><b>System Settings</b></li>
+      <li><span>Look up “brisk”</span><b>Dictionary</b></li>
+      <li><span>What events are happening around me?</span><b>Web</b></li>
+      <li><span>Search for the weather in Tokyo</span><b>Weather</b></li>
+      <li><span>Close Calculator</span><b>macOS</b></li>
     </ul>
-    <p>Measured on 30 December 2026 on one Mac, with the free local model. Your times will differ.</p>
   </div>
 </div></section>
 

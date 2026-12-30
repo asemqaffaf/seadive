@@ -2,6 +2,7 @@
 
 ## Next
 
+- Steps start sooner: Seadive reads a window once for each decision, not up to three times.
 - The pointer looks like the icon: the same arrow dives to where Seadive acts, with a label in the colors of the sea.
 - The About window shows Seadive's icon, version and license when the app is started from its source code.
 

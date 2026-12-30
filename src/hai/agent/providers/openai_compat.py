@@ -1534,6 +1534,8 @@ class OpenAICompatibleProvider:
         self.screen_items_fn: Callable[[], list[ScreenItem]] | None = None
         # Makes the window in front bigger if almost nothing fits into it; True if it did.
         self.make_room_fn: Callable[[], bool] | None = None
+        self._items_now: list[ScreenItem] | None = None  # What the window shows, until something can have changed.
+        self._in_step = False
         self._listing = Listing()
         self._corrected = False
         self._sum: str | None = None  # The sum that was typed last.
@@ -1821,6 +1823,7 @@ class OpenAICompatibleProvider:
         max_tokens: int = 0,
         think: bool = False,
     ) -> dict[str, Any]:
+        self._items_now = None  # The window can change while the model thinks.
         content: Any = text
         if frame is not None:
             image = base64.b64encode(frame.image_bytes).decode("ascii")
@@ -1864,12 +1867,18 @@ class OpenAICompatibleProvider:
         )
         return _extract_json_object(_reply_text(resp))
 
+    def _window_items(self) -> list[ScreenItem]:
+        """The items on screen. Reading a big window takes seconds, so one look serves everything that is decided at once."""
+        if self._items_now is None or not self._in_step:
+            self._items_now = self.screen_items_fn() if self.screen_items_fn is not None else []
+        return list(self._items_now)
+
     def _sum_on_screen(self) -> tuple[str, str] | None:
         """The typed sum with its result, if the calculator shows the right one."""
         result = sum_result(self._sum) if self._sum and self.screen_items_fn is not None else None
         if result is None or self.screen_items_fn is None:
             return None
-        texts = [f"{item.label} {item.state}".replace(",", "") for item in self.screen_items_fn()]
+        texts = [f"{item.label} {item.state}".replace(",", "") for item in self._window_items()]
         shown = any(result in re.findall(r"-?\d+(?:\.\d+)?", text.replace("\u2212", "-")) for text in texts)
         return (f"{self._sum} = {result}", result) if shown else None
 
@@ -1879,7 +1888,7 @@ class OpenAICompatibleProvider:
         if self._found:
             lines.append("Seen on earlier screens, also part of the answer:\n" + "\n".join(f"- {n}" for n in self._found))
         sums_shown = ""
-        items = self.screen_items_fn() if self.screen_items_fn is not None and not is_browser(self._front_app_name()) else []
+        items = self._window_items() if self.screen_items_fn is not None and not is_browser(self._front_app_name()) else []
         if items:
             # Small models misread numbers in a picture.
             if rows := text_lines(items):
@@ -1965,7 +1974,7 @@ class OpenAICompatibleProvider:
             return []
         return [
             Action(kind="click", x=item.x, y=item.y, intent=f"Click {item.label}")
-            for item in blank_template(self.screen_items_fn())
+            for item in blank_template(self._window_items())
         ]
 
     def _makes_documents(self) -> bool:
@@ -2155,7 +2164,7 @@ class OpenAICompatibleProvider:
             if step["kind"] == "answer":
                 if self.screen_items_fn is not None and not self._sought_table and not is_browser(self._front_app_name()):
                     self._sought_table = True
-                    in_view = self.screen_items_fn()
+                    in_view = self._window_items()
                     if seeks_table(in_view) or (in_view := start_out_of_view(in_view, self._table_written())):
                         return AgentTurnResult(actions=[parse_action_dict(scroll_to_top(in_view))])
                 if opening := self._open_result(history):
@@ -2223,7 +2232,7 @@ class OpenAICompatibleProvider:
         typed = self._typed_last(history)
         if not typed or self._opened_result or self.screen_items_fn is None or is_browser(self._front_app_name()):
             return None
-        items = self.screen_items_fn()
+        items = self._window_items()
         if result := matching_result(items, typed):
             self._opened_result = True
             click = {"kind": "click", "x": result.x, "y": result.y, "clicks": 1, "intent": f"Open {result.label[:60]}"}
@@ -2315,7 +2324,7 @@ class OpenAICompatibleProvider:
         acted = any(step["kind"] == "on_screen" for step in self._plan or [])
         if self.screen_items_fn is None or self._found or self.reasoning_effort is None or not acted:
             return None  # An answer is its own check, and the loop has seen a text appear.
-        items = self.screen_items_fn()
+        items = self._window_items()
         if any(item.kind == "menu item" for item in items):
             return "A menu is still open."
         done = [o.action for t in history for o in t.outcomes if o.executed and not o.error and o.action.kind not in ("wait", "screenshot")]
@@ -2392,7 +2401,7 @@ class OpenAICompatibleProvider:
             if submitted and following and following[0]["kind"] == "answer":
                 return True  # The answer step looks at the result anyway.
             text = typed[0].text or ""
-            if submitted and self.screen_items_fn is not None and is_search_for(task, text) and search_with(self.screen_items_fn(), text):
+            if submitted and self.screen_items_fn is not None and is_search_for(task, text) and search_with(self._window_items(), text):
                 return True  # Its results are listed now. See _open_result.
             return is_typing_for(task, text, submitted)
         return len(acted) == 1 and acted[0].kind == "click" and is_click_for(task, acted[0].intent)
@@ -2413,15 +2422,15 @@ class OpenAICompatibleProvider:
         tasks = self._tasks()
         if any(o.error == WRONG_CELL_ERROR for o in previous_outcomes) and self.screen_items_fn is not None and not self._scrolled_to_cell:
             self._scrolled_to_cell = True
-            if raw := scroll_table(self.screen_items_fn()):
+            if raw := scroll_table(self._window_items()):
                 return AgentTurnResult(actions=[parse_action_dict(raw)])
         if self.screen_items_fn is not None and not self._sought_table and not _MAKES_DOCUMENT.search(self._plan_goal or goal):
             self._sought_table = True
-            in_view = self.screen_items_fn()
+            in_view = self._window_items()
             if seeks_table(in_view) or (in_view := start_out_of_view(in_view, self._table_written())):
                 return AgentTurnResult(actions=[parse_action_dict(scroll_to_top(in_view))])
         while_adding = self.screen_items_fn is not None and self._scrolls_to_end < MAX_TABLE_SCROLLS
-        if while_adding and self.screen_items_fn is not None and needs_free_row(items := self.screen_items_fn(), self._plan_goal or goal):
+        if while_adding and self.screen_items_fn is not None and needs_free_row(items := self._window_items(), self._plan_goal or goal):
             seen = [item.label for item in items if item.kind == "cell"]
             if seen != self._cells_seen and (raw := scroll_table(items)):
                 self._scrolls_to_end, self._cells_seen = self._scrolls_to_end + 1, seen
@@ -2466,7 +2475,7 @@ class OpenAICompatibleProvider:
                 self._listed = True
                 return result
         self._listed = False
-        items = self.screen_items_fn() if self.screen_items_fn is not None else []
+        items = self._window_items() if self.screen_items_fn is not None else []
         if is_usable(items):  # Otherwise the picture is all there is, e.g. in a game.
             self._guesses += 1
             if self._guesses > MAX_GUESSES:
@@ -2490,7 +2499,7 @@ class OpenAICompatibleProvider:
         doubt: bool,
     ) -> AgentTurnResult | None:
         assert self.screen_items_fn is not None
-        all_items = self.screen_items_fn()
+        all_items = self._window_items()
         if any(item.kind == "cell" for item in all_items):
             all_items = [item for item in all_items if not is_formula_bar(item)]
         self._items_before = self._items_before or all_items
@@ -2790,8 +2799,12 @@ class OpenAICompatibleProvider:
         previous_interaction_id: str | None,
     ) -> AgentTurnResult:
         del previous_interaction_id
-        turn = self._planned_turn(goal, latest_frame, history, previous_outcomes)
-        turn = turn or self._ask_for_step(goal, latest_frame, history, previous_outcomes)
+        self._items_now, self._in_step = None, True  # The last actions changed the window.
+        try:
+            turn = self._planned_turn(goal, latest_frame, history, previous_outcomes)
+            turn = turn or self._ask_for_step(goal, latest_frame, history, previous_outcomes)
+        finally:
+            self._in_step = False
         if asks_for_new(self._plan_goal or goal):
             actions = [replace(a, only_empty=True) if a.kind == "type_text" else a for a in turn.actions]
             turn = replace(turn, actions=actions)
@@ -2807,6 +2820,7 @@ class OpenAICompatibleProvider:
         doubt: bool = False,
     ) -> AgentTurnResult:
         """Ask the model for the next action from the screenshot."""
+        self._items_now = None  # As in _ask_json.
         model_id = self._resolve_model()
         area = None if self._close_up else _missed_click_area(previous_outcomes)
         self._close_up = area is not None  # Never twice in a row: the target may be somewhere else.

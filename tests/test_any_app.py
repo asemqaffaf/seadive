@@ -2241,3 +2241,24 @@ def test_opening_an_app_is_a_step_of_its_own() -> None:
     raw = [{"kind": "on_screen", "task": "open system settings and enable dark mode"}]
     steps = clean_plan(raw, "turn on dark mode", ["System Settings", "Mail"], "Code")
     assert steps[0] == {"kind": "open_app", "name": "System Settings"} and "dark mode" in steps[1]["task"]
+
+
+def test_one_step_reads_the_window_once_and_the_next_step_reads_it_again() -> None:
+    reads: list[int] = []
+
+    def _items() -> list[ScreenItem]:
+        reads.append(1)
+        return [ScreenItem("button", f"Button {n}", 100.0, 20.0 * n) for n in range(1, 12)]
+
+    def _http(url: str, **kwargs: Any) -> dict[str, Any]:
+        reply = {"thought": "x", "actions": [{"kind": "click", "item": 3}], "done": False}
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+    provider = OpenAICompatibleProvider(model="m", http_fn=_http)
+    provider.installed_apps_fn = lambda: ["Safari"]
+    provider.front_app_fn = lambda: "Safari"
+    provider.screen_items_fn = _items
+    for step in (1, 2):
+        turn = provider.next_turn(goal="click button 3", latest_frame=FRAME, history=[], previous_outcomes=[], previous_interaction_id=None)
+        assert [a.kind for a in turn.actions] == ["click"]
+        assert len(reads) == step
