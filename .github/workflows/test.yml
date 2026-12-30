@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.repository == 'asemqaffaf/seadive'  # Free for public repositories only.
     runs-on: macos-26
     timeout-minutes: 15
     steps:
