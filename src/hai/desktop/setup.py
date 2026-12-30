@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from hai.desktop.bundle import BUNDLE_ID
 
 MODEL_NAME = "Qwen3.5 4B"
 MODEL_SIZE = "3 GB"
@@ -60,13 +63,38 @@ def run_step(step: str, open_url: Callable[[str], Any], run: Callable[..., Any] 
     return None
 
 
+_forgotten: set[str] = set()
+
+
+def forget_old_permission(pane: str, run: Callable[..., Any] = subprocess.run) -> None:
+    """Remove Seadive's own switch from the list, for example the one of an earlier version.
+
+    Seadive is not signed by Apple, so macOS ties a permission to one exact build. After an update the old switch still
+    says "on", but does nothing. Only once per start: a switch turned on after that counts when Seadive opens again.
+    """
+    service = {"screen_recording": "ScreenCapture", "accessibility": "Accessibility"}.get(pane)
+    if service is None or pane in _forgotten or not getattr(sys, "frozen", False):
+        return
+    _forgotten.add(pane)
+    try:
+        run(["/usr/bin/tccutil", "reset", service, BUNDLE_ID], capture_output=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # The user can remove it with the - button there.
+
+
 def ask_macos_for(pane: str) -> None:
     """Put Seadive on the list in System Settings. macOS lists an app only after it asked."""
     if pane == "screen_recording":
         import Quartz
 
+        if Quartz.CGPreflightScreenCaptureAccess():
+            return
+        forget_old_permission(pane)
         Quartz.CGRequestScreenCaptureAccess()
     elif pane == "accessibility":
-        from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+        from ApplicationServices import AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
 
+        if AXIsProcessTrusted():
+            return
+        forget_old_permission(pane)
         AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})

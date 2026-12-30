@@ -239,6 +239,16 @@ def _import_quartz() -> Any:
     return Quartz
 
 
+def _may_record_screen() -> bool:
+    """Whether macOS allows it, without asking the user: a test screenshot without the permission opens a window of macOS."""
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return True  # Unknown, so the test screenshot tells.
+
+
 def check_macos_environment(
     *,
     test_capture: bool = True,
@@ -305,7 +315,12 @@ def check_macos_environment(
 
     sc_exists = is_macos and os.path.exists("/usr/sbin/screencapture")
     capture_pixels: tuple[int, int] | None = None
-    if sc_exists and test_capture:
+    if sc_exists and test_capture and not _may_record_screen():
+        notes.append(
+            "Grant Screen & System Audio Recording permission in System Settings -> Privacy & Security, "
+            "then restart Seadive or your terminal."
+        )
+    elif sc_exists and test_capture:
         try:
             with tempfile.TemporaryDirectory(prefix="hai_doc_") as tmpdir:
                 out_path = os.path.join(tmpdir, "check.png")

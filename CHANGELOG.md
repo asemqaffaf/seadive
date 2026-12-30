@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5
+
+- macOS no longer asks for Screen Recording again and again while the settings are open.
+- After an update, *Turn on* replaces the old switch in System Settings, which was on but did nothing.
+
 ## 0.3.4
 
 - One line in Terminal installs Seadive, without the detour through System Settings.
