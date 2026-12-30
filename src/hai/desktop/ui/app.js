@@ -390,6 +390,12 @@
     }
   }
 
+  /** Speech can be longer than the bar: keep its end in view, as typing does. */
+  function showNewestWords(input) {
+    const end = input.scrollWidth;
+    input.scrollLeft = getComputedStyle(input).direction === "rtl" ? -end : end;
+  }
+
   function updateButtons() {
     const running = Boolean(lastState && lastState.running);
     const listening = Boolean(lastState && lastState.voice_listening);
@@ -422,7 +428,11 @@
 
     const input = $("hud-chat-input");
     if (listening && state.voice_partial) {
-      input.value = String(state.voice_partial);
+      const heard = String(state.voice_partial);
+      if (input.value !== heard) {
+        input.value = heard;
+        showNewestWords(input);
+      }
       voiceFilledInput = true;
     } else if (wasListening && !listening && voiceFilledInput) {
       input.value = "";

@@ -52,3 +52,11 @@ def test_bar_fades_only_when_unfocused_and_not_needed() -> None:
     assert _bar_opacity(floating=True, focused=True, attention=False) == 1
     assert _bar_opacity(floating=True, focused=False, attention=True) == 1
     assert _bar_opacity(floating=False, focused=False, attention=False) == 1
+
+
+def test_long_speech_keeps_the_newest_words_in_view() -> None:
+    # Text set from a script does not scroll the bar, so long speech once showed only its beginning.
+    html = load_ui_html()
+    assert "input.value = heard;\n        showNewestWords(input);" in html
+    assert "input.scrollLeft = " in html
+    assert 'id="hud-chat-input" type="text" dir="auto"' in html
