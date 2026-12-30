@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from hai.agent import AgentLoop, AgentTurnResult, TurnRecord, prune_history_screenshots
+from hai.agent.loop import ProviderError
 from hai.agent.providers.gemini import GeminiComputerUseProvider, parse_gemini_function_call
 from hai.cli import main as cli_main
 from hai.driver import Action, MockDriver, ScreenFrame
@@ -126,6 +128,10 @@ def test_gemini_provider_and_agent_loop_end_to_end(tmp_path: Path) -> None:
     assert len(fake_client.calls[1]["input"]) == 2
     assert fake_client.calls[1]["input"][0]["type"] == "function_result"
     assert fake_client.calls[1]["input"][0]["call_id"] == "fc_1"
+    # Gemini refuses the result of an action with a JPEG: "requires function response to contain an image of mime_type image/png".
+    for part in (fake_client.calls[0]["input"][1], fake_client.calls[1]["input"][0]["result"][1]):
+        assert part["mime_type"] == "image/png"
+        assert base64.b64decode(part["data"]).startswith(b"\x89PNG")
 
 
 def test_req4_wait_move_mouse_and_screenshot_turns_excluded_from_stuck_detection() -> None:
@@ -425,3 +431,15 @@ def test_cli_smoke_commands(tmp_path: Path) -> None:
     lines = (audit_dir / "audit.jsonl").read_text().splitlines()
     assert len(lines) == 2
     assert json.loads(lines[0])["dry_run"] is True
+
+
+def test_a_gemini_model_that_cannot_control_a_computer_says_so() -> None:
+    def _refuse(**_: Any) -> None:
+        raise RuntimeError("Error code: 400 - {'error': {'message': 'Computer Use is not enabled for this model'}}")
+
+    client = SimpleNamespace(interactions=SimpleNamespace(create=_refuse))
+    provider = GeminiComputerUseProvider(client=client, model="gemini-9-poet")
+    with pytest.raises(ProviderError, match="gemini-9-poet cannot control a computer. Choose another"):
+        provider.next_turn(
+            goal="g", latest_frame=MockDriver().screenshot(), history=[], previous_outcomes=[], previous_interaction_id=None
+        )

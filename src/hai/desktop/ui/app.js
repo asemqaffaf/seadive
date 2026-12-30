@@ -152,7 +152,6 @@
     const provider = $("provider-select").value;
     $("cloud-key-input").placeholder = hasKey ? "Stored" : "Paste your key";
     if (!hasKey) connectionNote(`Enter your ${CLOUD[provider].name} key under More`, "err");
-    else if (provider === "gemini") connectionNote("Gemini key found", "ok");
     else checkConnection(); // Also lists the models that this key can use.
   }
 
@@ -419,7 +418,7 @@
     document.body.classList.toggle("hud-mode", collapsed);
     if (!collapsed && !settingsOpen) {
       checkSetup();
-      if ($("provider-select").value !== "gemini") checkConnection();
+      checkConnection();
     }
     settingsOpen = !collapsed;
     show($("crash-row"), Boolean(state.crashed));

@@ -824,7 +824,7 @@ class DesktopController:
         timeout_sec: float = 10.0,
     ) -> dict[str, Any]:
         """Verify reachability of the LAN LM Studio / OpenAI-compatible server and list models."""
-        if self._config.provider in ("claude", "chatgpt"):
+        if self._config.provider in CLOUD_PROVIDERS:
             return self._test_cloud(self._config.provider)
         with self._lock:
             raw_url = base_url if base_url is not None else self._config.base_url

@@ -14,6 +14,7 @@ from typing import Any
 from PIL import Image
 
 from hai.agent.loop import AgentTurnResult, ModelFormatError, ProviderError
+from hai.agent.providers.gemini import models_for_control
 from hai.agent.providers.openai_compat import (
     OpenAICompatibleProvider,
     _extract_json_object,
@@ -27,6 +28,7 @@ DEFAULT_CLAUDE_MODEL = "claude-opus-5-6"
 DEFAULT_CHATGPT_MODEL = "gpt-6.2-sol"
 CLAUDE_URL = "https://api.anthropic.com"
 CHATGPT_URL = "https://api.openai.com/v1"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"  # Only for the list of models.
 MAX_TOKENS = 16_000  # Includes what the model thinks.
 CLAUDE_MAX_EDGE, CLAUDE_MAX_IMAGE_TOKENS = 2576, 4784  # Claude makes larger pictures smaller.
 # These can hand a request that a safety check declined by mistake to another Claude model.
@@ -321,6 +323,21 @@ def _can_run_hai(model: Any) -> bool:
     return bool(can and can.image_input.supported and can.structured_outputs.supported and can.effort.supported)
 
 
+def _list_gemini_models(api_key: str | None, timeout_sec: float) -> list[str]:
+    if not api_key:
+        raise ProviderError("Enter your Gemini key in the settings.")
+    try:
+        names = list_openai_compatible_models(GEMINI_URL, api_key=api_key, timeout_sec=timeout_sec, http_fn=_http_json)
+    except ProviderError as exc:
+        status = re.search(r"HTTP (\d{3})", str(exc))
+        if status is None:
+            raise ProviderError("Gemini cannot be reached. Check your internet connection.") from None
+        if status[1] in ("400", "401", "403"):  # Google answers 400 to a wrong key.
+            raise ProviderError("Gemini did not accept your key. Check it in the settings.") from None
+        raise ProviderError(f"Gemini did not list its models (error {status[1]}). Try again in a moment.") from None
+    return models_for_control(name.removeprefix("models/") for name in names)
+
+
 def list_cloud_models(provider: str, api_key: str | None, timeout_sec: float = 10.0) -> list[str]:
     """The models that Seadive can use with this key. Asking is free, so it also shows whether the key works."""
     if provider == "chatgpt":
@@ -333,6 +350,8 @@ def list_cloud_models(provider: str, api_key: str | None, timeout_sec: float = 1
                 raise chatgpt._problem(int(match[1]), match[2]) from None
             raise
         return sorted((name for name in names if _CHATGPT_MODEL.fullmatch(name)), reverse=True)
+    if provider == "gemini":
+        return _list_gemini_models(api_key, timeout_sec)
     claude = ClaudeProvider(api_key=api_key, timeout_sec=timeout_sec)
     claude._need_key()
     client = _claude_client(api_key, CLAUDE_URL, timeout_sec)

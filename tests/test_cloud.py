@@ -289,6 +289,27 @@ def test_the_models_that_are_offered(service: Service, monkeypatch: pytest.Monke
             cloud.list_cloud_models(provider, "k")
 
 
+def test_the_gemini_models_that_can_control_a_computer(
+    service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = (
+        "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-5-not-known-yet", "gemini-helium", "gemini-2.0-flash",
+        "gemini-live-1", "gemini-3.1-flash-image", "gemini-3.8-flash-tts", "gemini-embedding-2", "gemini-decision-2", "veo-4", "gemma-4",
+    )  # fmt: skip
+    service.replies = [(200, {"data": [{"id": f"models/{name}"} for name in names]})]
+    monkeypatch.setattr(cloud, "GEMINI_URL", f"{service.url}/v1")
+    monkeypatch.setattr("hai.desktop.controller._cloud_key", lambda provider: "k")
+    ctrl = DesktopController(config_path=tmp_path / "d.json", sessions_dir=tmp_path / "s")
+    ctrl.save_config({"provider": "gemini"})
+    assert ctrl.test_connection()["models"] == [
+        "gemini-helium", "gemini-5-not-known-yet", "gemini-4-hydrogen", "gemini-3.8-flash",
+    ]  # fmt: skip
+    service.replies = [(400, {"error": {"message": "Please pass a valid API key"}})]  # Google's answer to a wrong key.
+    assert "did not accept your key" in ctrl.test_connection()["error"]
+    with pytest.raises(ProviderError, match="Enter your Gemini key"):
+        cloud.list_cloud_models("gemini", None)
+
+
 def test_the_app_uses_the_chosen_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("hai.desktop.controller._cloud_key", lambda provider: f"key-{provider}")
     monkeypatch.setattr("hai.desktop.controller._has_cloud_key", lambda provider: True)

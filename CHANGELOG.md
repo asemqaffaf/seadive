@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.6
+
+- Gemini no longer stops after the first step: it gets each screenshot as PNG, the only kind it accepts there.
+- The settings list the Gemini models of your key, new ones included, and say so if Google does not accept the key.
+
 ## 0.3.5
 
 - macOS no longer asks for Screen Recording again and again while the settings are open.
