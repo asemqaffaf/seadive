@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "seadive"
+version = "0.3.3"
+description = "Does tasks on your Mac: you say what you want, and it works in your apps."
+readme = "README.md"
+license = "GPL-3.0-only"
+authors = [{ name = "Asem Qaffaf" }]
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=10.0.0",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+gemini = [
+    "google-genai>=3.8.0",
+]
+claude = [
+    "anthropic>=2.25.0",
+]
+mcp = [
+    "mcp>=1.2.0",
+]
+kvmd = [
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+]
+desktop = [
+    "pywebview>=5.3",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-WebKit>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Speech>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-AVFoundation>=10.0; sys_platform == 'darwin'",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+build = [
+    "pyinstaller>=6.10; sys_platform == 'darwin'",
+]
+all = [
+    "google-genai>=3.8.0",
+    "anthropic>=2.25.0",
+    "mcp>=1.2.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+    "pywebview>=5.3",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-WebKit>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Speech>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-AVFoundation>=10.0; sys_platform == 'darwin'",
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+seadive = "hai.cli:main"
+hai = "hai.cli:main"
+seadive-desktop = "hai.desktop.window:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hai"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

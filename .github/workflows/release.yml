@@ -1,0 +1,29 @@
+# A tag such as v0.2.0 builds Seadive.app and makes a draft release with it. Publish the draft after trying the app.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: The tag must match the version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/hai/__init__.py)"
+      - run: uv sync --frozen --managed-python --python 3.11 --extra desktop --extra claude --extra dev --extra mcp
+      - run: uv run --no-sync pytest -q
+      - run: packaging/build.sh
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && shasum -a 256 Seadive-*.zip > SHA256.txt)
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 && exit 0  # Made by hand already.
+          gh release create "$GITHUB_REF_NAME" dist/Seadive-*.zip dist/SHA256.txt --draft --title "Seadive ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md

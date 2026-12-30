@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Seadive</title>
+  <style>/*__HAI_STYLES__*/</style>
+</head>
+<body class="hud-mode">
+
+  <!-- Command bar -->
+  <div id="hud-shell" class="hud-shell">
+    <form id="hud-chat-form" class="bar" autocomplete="off" title="Drag to move">
+      <div class="bar-field">
+        <input id="hud-chat-input" type="text" title="" placeholder="What should I do on your Mac?" aria-label="Tell Seadive what to do" />
+        <button id="hud-feedback" type="button" class="bar-error hidden" title="Dismiss"></button>
+      </div>
+
+      <label class="mode">
+        <select id="hud-mode-select" aria-label="How much Seadive can do alone" title="How much Seadive can do alone">
+          <option value="dry-run">Preview</option>
+          <option value="confirm">Ask first</option>
+          <option value="supervised-auto">Auto</option>
+          <option id="mode-super-access" value="super-access">Super</option>
+        </select>
+        <svg viewBox="0 0 10 6" fill="currentColor" aria-hidden="true"><path d="M0 .5h10L5 5.5z" /></svg>
+      </label>
+
+      <button id="btn-hud-erase" type="button" class="icon hidden" title="Clear" aria-label="Clear the text">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></svg>
+      </button>
+
+      <button id="btn-expand-hud" type="button" class="icon" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 8h8.5M19 8h1M4 16h1M11.5 16H20" /><circle cx="15.8" cy="8" r="2.7" /><circle cx="8.2" cy="16" r="2.7" /></svg>
+      </button>
+      <button id="btn-quit" type="button" class="icon" title="Quit Seadive" aria-label="Quit Seadive">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path class="off" d="M12 3.5v8M7 6.6a7.5 7.5 0 1 0 10 0" /><path class="hide" d="M6 12h12" /></svg>
+      </button>
+
+      <button id="btn-hud-mic" type="button" class="icon main" title="Speak (⌘D)" aria-label="Speak">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="currentColor" stroke="none" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5" /></svg>
+      </button>
+      <button id="btn-hud-send" type="submit" class="icon main send hidden" title="Send (Return)" aria-label="Send">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+      </button>
+      <button id="btn-hud-stop" type="button" class="icon main stop hidden" title="Stop (press Esc twice)" aria-label="Stop">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.2" /></svg>
+      </button>
+    </form>
+
+    <div id="approval-hud" class="approval hidden" role="alertdialog" aria-label="Seadive needs your approval"></div>
+
+    <div id="hud-chat-card" class="thread hidden">
+      <button id="btn-hud-clear" type="button" class="text-btn thread-clear">Clear</button>
+      <div class="thread-log"><div id="hud-chat-log" class="thread-list" aria-live="polite"></div></div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div id="app-shell" class="app-shell">
+    <div id="approval-full" class="approval hidden" role="alertdialog" aria-label="Seadive needs your approval"></div>
+
+    <main class="page">
+      <section id="setup" class="hidden">
+        <h2>Get Seadive ready</h2>
+        <div id="setup-list" class="group"></div>
+        <p id="setup-hint" class="hint hidden">After you turn on Screen Recording, Seadive has to be opened again. <button id="btn-reopen" type="button" class="text-btn">Reopen Seadive</button></p>
+        <p class="hint setup-only"><button id="btn-setup-more" type="button" class="text-btn">Use Claude, ChatGPT or another model instead</button></p>
+      </section>
+
+      <section>
+        <h2><label for="instructions-input">Your instructions</label></h2>
+        <textarea id="instructions-input" rows="4" maxlength="2000" placeholder="Seadive follows these on every task. For example: Use Safari for websites. Never send a message without asking me."></textarea>
+      </section>
+
+      <div class="group">
+        <div class="line"><label for="model-select">Model<small id="conn-feedback"></small></label>
+          <select id="model-select"><option value="">Automatic</option></select></div>
+        <div class="line"><label for="reasoning-select">Reasoning<small id="reasoning-note"></small></label>
+          <select id="reasoning-select"></select></div>
+        <div class="line"><label for="hud-speed-select">Speed</label>
+          <select id="hud-speed-select">
+            <option value="fast">Fast</option>
+            <option value="balanced">Balanced</option>
+            <option value="deliberate">Careful</option>
+          </select></div>
+        <label class="line"><span>Speak replies</span><input id="chk-voice-replies" class="switch" type="checkbox" /></label>
+      </div>
+
+      <details>
+        <summary>More</summary>
+        <div class="group">
+          <div class="line"><label for="provider-select">Runs on<small id="provider-note"></small></label>
+            <select id="provider-select">
+              <option value="lmstudio">LM Studio</option>
+              <option value="claude">Claude</option>
+              <option value="chatgpt">ChatGPT</option>
+              <option value="gemini">Google Gemini</option>
+            </select></div>
+          <div class="line lan"><label for="base-url-input">Server address</label>
+            <input id="base-url-input" type="text" spellcheck="false" placeholder="http://192.168.1.50:1234/v1" /></div>
+          <div class="line lan"><label for="api-key-input">Server key<small>Forgotten when you quit</small></label>
+            <input id="api-key-input" type="password" autocomplete="off" placeholder="Usually not needed" /></div>
+          <div class="line cloud"><label for="cloud-key-input"><span id="cloud-key-name">Key</span><small>Kept in your keychain</small></label>
+            <input id="cloud-key-input" type="password" autocomplete="off" placeholder="Paste your key" /></div>
+          <div class="line cloud"><span id="cloud-cost"></span><button id="btn-key-page" type="button" class="btn">Get a key</button></div>
+          <div class="line"><label for="hotkey-select">Shortcut to open Seadive</label>
+            <select id="hotkey-select">
+              <option value="cmd+shift+space">⌘ ⇧ Space</option>
+              <option value="opt+space">⌥ Space</option>
+              <option value="ctrl+space">⌃ Space</option>
+            </select></div>
+          <label class="line"><span>Pause while I use the mouse</span><input id="chk-mouse-takeover" class="switch" type="checkbox" /></label>
+          <label class="line"><span>Hide Seadive from screenshots</span><input id="chk-hide-capture" class="switch" type="checkbox" /></label>
+          <div class="line"><label for="max-steps-input">Most steps per task</label><input id="max-steps-input" class="num" type="number" min="1" max="200" /></div>
+          <div class="line"><label for="wall-time-input">Most seconds per task</label><input id="wall-time-input" class="num" type="number" min="0" max="3600" /></div>
+          <div class="line"><label for="keep-select">Delete screenshots of tasks</label>
+            <select id="keep-select">
+              <option value="1">After a day</option>
+              <option value="7">After a week</option>
+              <option value="30">After a month</option>
+              <option value="0">Never</option>
+            </select></div>
+          <label class="line"><span>Look for updates</span><input id="chk-updates" class="switch" type="checkbox" /></label>
+          <div id="crash-row" class="line hidden"><span>Seadive closed unexpectedly<small>The report stays on this Mac</small></span><button id="btn-crash" type="button" class="btn">Show report</button></div>
+          <div class="line"><span>Version <span id="version"></span></span><button id="btn-update" type="button" class="btn hidden"></button></div>
+          <div id="log-row" class="line hidden"><span>Last task</span><button id="btn-open-audit" type="button" class="btn">Show log files</button></div>
+        </div>
+      </details>
+    </main>
+
+    <footer class="foot">
+      <span id="save-note" role="status"></span>
+      <button id="btn-enter-hud" type="button" class="btn solid">Done</button>
+    </footer>
+  </div>
+
+  <script>/*__HAI_SCRIPT__*/</script>
+</body>
+</html>

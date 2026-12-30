@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seadive: open-source AI agent that does tasks on your Mac</title>
+<meta name="description" content="Seadive is a free, open-source AI agent for Mac. Type or say a task and it clicks and types in your apps, with a local model or your own key.">
+<link rel="canonical" href="https://asemqaffaf.github.io/seadive/">
+<meta property="og:title" content="Seadive: open-source AI agent for Mac">
+<meta property="og:description" content="Say what you want. Seadive does it in your apps.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://asemqaffaf.github.io/seadive/">
+<meta property="og:site_name" content="Seadive">
+<meta property="og:image" content="https://asemqaffaf.github.io/seadive/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Seadive: an orange cursor dives into the sea beside the bar of the app">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#e8f6f3">
+<link rel="icon" href="favicon.png">
+<style>
+@font-face { font-family: Gabarito; src: url(gabarito.woff2) format("woff2"); font-weight: 700 800; font-display: swap; }
+:root { color-scheme: light; --foam: #e8f6f3; --lagoon: #26a6ac; --deep: #074e62; --abyss: #041b28; --buoy: #ff7a2f; --ink: #0a2530; }
+* { box-sizing: border-box; min-width: 0; margin: 0; }
+html { scroll-behavior: smooth; }
+body { background: var(--abyss); color: var(--ink); font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; overflow-x: clip; }
+h1, h2, h3, .name { font-family: Gabarito, system-ui, sans-serif; font-weight: 800; line-height: 1.04; letter-spacing: -0.015em; text-wrap: balance; }
+h1 { font-size: clamp(40px, 5.6vw, 72px); }
+h2 { font-size: clamp(32px, 4vw, 50px); }
+h3 { font-size: 23px; letter-spacing: -0.005em; }
+a { color: inherit; text-underline-offset: 3px; }
+:focus-visible { outline: 3px solid var(--buoy); outline-offset: 3px; border-radius: 6px; }
+.wrap { max-width: 1160px; margin: 0 auto; padding-inline: max(24px, 4vw); }
+section { padding-block: clamp(56px, 8vw, 108px); }
+
+header { position: absolute; inset: 0 0 auto; z-index: 2; }
+header .wrap { display: flex; align-items: center; gap: 26px; height: 76px; }
+.name { display: flex; align-items: center; gap: 9px; font-size: 25px; margin-right: auto; text-decoration: none; }
+header nav { display: flex; gap: 24px; font-size: 16px; }
+header nav a { text-decoration: none; padding-block: 10px; }
+header nav a:hover { text-decoration: underline; }
+
+.top { position: relative; padding: 0; background: var(--foam); overflow: hidden; }
+.top .wrap { position: relative; z-index: 1; padding-top: clamp(116px, 12vw, 164px); padding-bottom: clamp(300px, 43vw, 560px); }
+.top p { max-width: 34em; margin-top: 20px; font-size: clamp(18px, 1.6vw, 21px); }
+.top h1 { max-width: 12em; }
+.sea { position: absolute; left: 0; right: 0; bottom: 0; width: 100%; height: clamp(330px, 47vw, 620px); }
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; margin-top: 30px; }
+.btn { display: inline-block; padding: 14px 26px; border-radius: 28px; background: var(--buoy); color: var(--abyss); font-weight: 650; font-size: 18px; text-decoration: none; }
+.btn:hover { background: #ff8f4e; }
+.get small { font-size: 15px; color: #3c5b66; }
+
+.bar { position: absolute; z-index: 1; left: max(24px, 4vw, calc((100vw - 1160px) / 2 + 4vw)); bottom: clamp(56px, 11vw, 170px); width: min(560px, 100% - 48px); padding: 0 24px 20px; border-radius: 32px; background: #fff; box-shadow: 0 18px 50px rgba(4, 27, 40, 0.34); }
+.bar .ask { display: flex; align-items: center; gap: 14px; height: 64px; border-bottom: 1px solid rgba(10, 37, 48, 0.12); font-size: 18px; }
+.bar .ask span:first-child { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar .ask i { font-style: normal; font-size: 14px; font-weight: 500; padding: 4px 13px; border-radius: 15px; background: #e6eeee; white-space: nowrap; }
+.bar .ask svg { width: 44px; height: 44px; padding: 10px; flex: none; margin-right: -12px; border-radius: 50%; background: #0b7285; color: #fff; }
+.bar .out { padding-top: 14px; min-height: 66px; font-size: 16.5px; line-height: 1.45; }
+.caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 2px; vertical-align: -3px; background: var(--buoy); }
+
+.ask-for { background: linear-gradient(#0b6a7c, var(--deep)); color: var(--foam); }
+.ask-for .wrap { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(32px, 6vw, 88px); }
+.ask-for p { margin-top: 18px; max-width: 30em; }
+.times { list-style: none; padding: 0; display: grid; gap: 17px; }
+.times div { display: flex; justify-content: space-between; gap: 16px; }
+.times b { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.times span.len { display: block; height: 7px; margin-top: 7px; border-radius: 4px; background: var(--buoy); }
+
+.modes { background: linear-gradient(var(--deep), #063648); color: var(--foam); }
+.modes p.lead { margin-top: 18px; max-width: 38em; }
+.modes ol { list-style: none; padding: 0; margin-top: 44px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.modes li { position: relative; padding: 0 22px 0 0; }
+.modes li svg { display: block; width: 44px; height: 44px; margin-left: -4px; }
+.modes li h3 { margin-top: 16px; }
+.modes li p { margin-top: 7px; }
+.modes li:nth-child(1) { padding-top: 0; } .modes li:nth-child(2) { padding-top: 44px; } .modes li:nth-child(3) { padding-top: 88px; } .modes li:nth-child(4) { padding-top: 132px; }
+.modes .stop { margin-top: 44px; font-size: clamp(20px, 2.2vw, 26px); line-height: 1.35; max-width: 27em; }
+kbd { display: inline-block; padding: 0 9px; border-radius: 7px; background: var(--foam); color: var(--ink); font: 600 0.82em/1.6 -apple-system, system-ui, sans-serif; }
+
+.data { background: linear-gradient(#063648, var(--abyss)); color: var(--foam); }
+.data .wrap { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px clamp(32px, 6vw, 88px); }
+.data h2 { grid-column: 1 / -1; max-width: 14em; }
+.data h3 + p { margin-top: 8px; }
+
+.install { background: var(--foam); }
+.install .wrap { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 44px clamp(32px, 6vw, 88px); }
+.install kbd { background: #cfe5e3; }
+.install h2 { grid-column: 1 / -1; }
+.install ol { padding-left: 1.3em; display: grid; gap: 16px; }
+.install li::marker { font-weight: 700; color: #b4470c; }
+.install ul { padding-left: 1.1em; display: grid; gap: 9px; }
+.install h3 { margin-bottom: 14px; }
+.install .get { grid-column: 1 / -1; margin-top: 0; }
+
+footer { background: var(--abyss); color: #b7cfd2; padding-block: 34px; font-size: 15px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+footer span { margin-right: auto; }
+
+@media (max-width: 760px) {
+  header nav { display: none; }
+  .top .wrap { padding-bottom: 430px; }
+  .sea { height: 460px; }
+  .bar { bottom: 40px; }
+  .ask-for .wrap, .data .wrap, .install .wrap { grid-template-columns: minmax(0, 1fr); }
+  .modes ol { grid-template-columns: minmax(0, 1fr); gap: 26px; }
+  .modes li, .modes li:nth-child(n) { padding: 0 0 0 62px; }
+  .modes li svg { position: absolute; left: 4px; top: -4px; }
+  .modes li h3 { margin-top: 0; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+.faq { background: #d7ecea; }
+.faq dl { margin-top: 36px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px clamp(32px, 6vw, 88px); }
+.faq dt { font: 800 22px/1.15 Gabarito, system-ui, sans-serif; }
+.faq dd { margin-top: 8px; }
+@media (max-width: 760px) { .faq dl { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Seadive", "url": "https://asemqaffaf.github.io/seadive/", "image": "https://asemqaffaf.github.io/seadive/icon.png", "description": "A free, open-source AI agent that does tasks in the apps on your Mac, with a local model or your own key.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "macOS 14.5 or later", "processorRequirements": "Apple silicon", "softwareVersion": "0.3.3", "downloadUrl": "https://github.com/asemqaffaf/seadive/releases/latest", "license": "https://www.gnu.org/licenses/gpl-3.0.html", "author": {"@type": "Person", "name": "Asem Qaffaf", "url": "https://github.com/asemqaffaf"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+</head>
+<body>
+
+<header><div class="wrap">
+  <a class="name" href="#top"><svg viewBox="-4 -4 38 38" width="32" height="32" aria-hidden="true"><path d="M27 27 0 17 12 12 17 0Z" fill="#ff7a2f" stroke="#ff7a2f" stroke-width="4" stroke-linejoin="round"/></svg>Seadive</a>
+  <nav><a href="#tasks">What it does</a><a href="#control">Control</a><a href="#data">Your data</a><a href="#install">Install</a><a href="https://github.com/asemqaffaf/seadive">Source code</a></nav>
+</div></header>
+
+<main id="top">
+<section class="top">
+  <div class="wrap">
+    <h1>Say it once. Seadive does it on your Mac.</h1>
+    <p>Seadive is a free, open-source AI agent for macOS. Type or speak a task in a small bar, and it opens the apps, clicks, types and reads the result while you watch.</p>
+    <div class="get"><a class="btn" href="#install" data-download>Download for Mac</a><small>Version 0.3.3. Apple silicon, macOS 14.5 or later.</small></div>
+  </div>
+  <svg class="sea" viewBox="0 0 1440 620" preserveAspectRatio="xMaxYMin slice" aria-hidden="true">
+    <defs>
+      <linearGradient id="w" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#26a6ac"/><stop offset="1" stop-color="#0b6a7c"/></linearGradient>
+      <linearGradient id="w2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7fcfce"/><stop offset="1" stop-color="#26a6ac"/></linearGradient>
+      <linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8f6f3" stop-opacity="0"/><stop offset=".25" stop-color="#e8f6f3" stop-opacity=".2"/><stop offset="1" stop-color="#e8f6f3" stop-opacity="0"/></linearGradient>
+    </defs>
+    <path fill="url(#w2)" d="M0 92C180 40 330 38 520 82S900 150 1090 92 1340 34 1440 58V620H0Z"/>
+    <path fill="url(#w)" d="M0 132C200 178 360 160 560 122S920 78 1110 128 1350 168 1440 136V620H0Z"/>
+    <path fill="url(#r)" d="M300 150 90 620H330L430 146ZM640 112 560 620H760L730 100ZM1240 150 1330 620H1440V150Z"/>
+    <g fill="#e8f6f3"><circle cx="900" cy="196" r="17"/><circle cx="862" cy="252" r="9"/><circle cx="944" cy="158" r="8"/><circle cx="838" cy="206" r="6"/><circle cx="1010" cy="172" r="5"/></g>
+    <path fill="#043a4b" opacity=".34" transform="translate(14 22)" d="M1236 548 899 423 1049 361 1111 211Z" stroke="#043a4b" stroke-width="34" stroke-linejoin="round"/>
+    <path fill="#ff7a2f" stroke="#ff7a2f" stroke-width="34" stroke-linejoin="round" d="M1236 548 899 423 1049 361 1111 211Z"/>
+    <path fill="#ffa165" d="M1236 548 1049 361 1111 211Z"/>
+  </svg>
+  <div class="bar" aria-label="Example of the Seadive bar">
+    <div class="ask"><span><span id="say">Search for the weather in Tokyo</span><b class="caret"></b></span><i>Ask first</i>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="currentColor" stroke="none"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5"/></svg></div>
+    <div class="out" id="out">Opens Weather, searches for Tokyo and shows its forecast.</div>
+  </div>
+</section>
+
+<section class="ask-for" id="tasks"><div class="wrap">
+  <div>
+    <h2>Everyday tasks, in the Mac apps you already use</h2>
+    <p>Seadive reads the buttons, fields and texts of the window through macOS, picks the next step, does it and looks at what changed. It needs no plug-in for each app.</p>
+    <p>Things nearby and general questions go to the web. A follow-up such as “make it shorter” continues the task before.</p>
+  </div>
+  <div>
+    <ul class="times">
+      <li><div><span>Close Calculator</span><b>2 s</b></div><span class="len" style="width:7%"></span></li>
+      <li><div><span>Open Calculator and work out 12 × 7</span><b>6 s</b></div><span class="len" style="width:21%"></span></li>
+      <li><div><span>Write a short text about rain in TextEdit</span><b>11 s</b></div><span class="len" style="width:38%"></span></li>
+      <li><div><span>What events are happening around me?</span><b>13 s</b></div><span class="len" style="width:45%"></span></li>
+      <li><div><span>Open the Displays settings</span><b>16 s</b></div><span class="len" style="width:55%"></span></li>
+      <li><div><span>Look up “brisk” in Dictionary</span><b>21 s</b></div><span class="len" style="width:72%"></span></li>
+      <li><div><span>Who won the World Cup in 2022?</span><b>21 s</b></div><span class="len" style="width:72%"></span></li>
+      <li><div><span>Search for the weather in Tokyo</span><b>29 s</b></div><span class="len" style="width:100%"></span></li>
+    </ul>
+    <p>Measured on 30 December 2026 on one Mac, with the free local model. Your times will differ.</p>
+  </div>
+</div></section>
+
+<section class="modes" id="control"><div class="wrap">
+  <h2>You choose how deep it goes</h2>
+  <p class="lead">Four modes, from only looking to working alone. Start at the surface and go deeper when you trust it.</p>
+  <ol>
+    <li><svg viewBox="-4 -4 38 38" aria-hidden="true"><path d="M27 27 0 17 12 12 17 0Z" fill="#ff7a2f" stroke="#ff7a2f" stroke-width="3" stroke-linejoin="round"/></svg><h3>Preview</h3><p>Shows what it would do. It never clicks or types.</p></li>
+    <li><svg viewBox="-4 -4 38 38" aria-hidden="true"><path d="M27 27 0 17 12 12 17 0Z" fill="#ff7a2f" stroke="#ff7a2f" stroke-width="3" stroke-linejoin="round"/></svg><h3>Ask first</h3><p>Asks before every click and keystroke.</p></li>
+    <li><svg viewBox="-4 -4 38 38" aria-hidden="true"><path d="M27 27 0 17 12 12 17 0Z" fill="#ff7a2f" stroke="#ff7a2f" stroke-width="3" stroke-linejoin="round"/></svg><h3>Auto</h3><p>Asks only before it changes something.</p></li>
+    <li><svg viewBox="-4 -4 38 38" aria-hidden="true"><path d="M27 27 0 17 12 12 17 0Z" fill="#ff7a2f" stroke="#ff7a2f" stroke-width="3" stroke-linejoin="round"/></svg><h3>Super</h3><p>Never asks. For when you watch it work.</p></li>
+  </ol>
+  <p class="stop">Press <kbd>Esc</kbd> twice or click Stop, and it stops at once. Moving the mouse pauses it.</p>
+</div></section>
+
+<section class="data" id="data"><div class="wrap">
+  <h2>The model can run on your own Mac</h2>
+  <div><h3>With LM Studio, it stays local</h3><p>The model works on your Mac, free and without a key. Your screen is not sent to an AI service. When a task needs the web, the search goes to that website.</p></div>
+  <div><h3>Claude, ChatGPT or Gemini, if you prefer</h3><p>Add your own key, which is kept in the macOS keychain. Your requests and screenshots then go to that service, and it charges you for each request.</p></div>
+  <div><h3>Records you can see</h3><p>Screenshots of each task stay on your Mac and are deleted after a week. You can choose a day, a month or never.</p></div>
+  <div><h3>No tracking</h3><p>Logs and crash reports are never sent. Seadive asks GitHub once per start if there is a newer version, and you can turn that off.</p></div>
+</div></section>
+
+<section class="install" id="install"><div class="wrap">
+  <h2>Install Seadive</h2>
+  <div><ol>
+    <li>Download the zip, open it and move Seadive to Applications.</li>
+    <li>Open Seadive. Apple has not checked this app, so macOS refuses the first time. If you want to go on, open System Settings, then Privacy &amp; Security, and click Open Anyway.</li>
+    <li>Follow the short list in the app: allow Accessibility and Screen Recording, then get LM Studio and a model, or add a key.</li>
+    <li>Press <kbd>⌘ ⇧ Space</kbd> and say what you want.</li>
+  </ol></div>
+  <div><h3>What you need</h3><ul>
+    <li>A Mac with Apple silicon and macOS 14.5 or later</li>
+    <li>For the local model: 16 GB of memory and about 4 GB of free space</li>
+  </ul>
+  <h3 style="margin-top:30px">Good to know</h3><ul>
+    <li>It makes mistakes. Keep it on Ask first for anything that matters.</li>
+    <li>It stops at “I am not a robot” checks and leaves them to you.</li>
+  </ul></div>
+  <div class="get"><a class="btn" href="https://github.com/asemqaffaf/seadive/releases/download/v0.3.3/Seadive-0.3.3.zip" id="download">Download Seadive 0.3.3</a><small>Zip, 36 MB</small></div>
+</div></section>
+
+<section class="faq" id="questions"><div class="wrap">
+  <h2>Questions</h2>
+  <dl>
+    <div><dt>Is Seadive free?</dt><dd>Yes. Seadive is free and open source under the GPL-3.0 license, and so is using it with a local model. Claude, ChatGPT and Gemini charge for each request on your own key.</dd></div>
+    <div><dt>Does it work without the internet?</dt><dd>With a local model in LM Studio, yes, for tasks inside your apps. You need the internet once to download the app and the model, and for anything on the web.</dd></div>
+    <div><dt>Which apps can it control?</dt><dd>Most Mac apps, because it uses the same information that macOS gives to screen readers. Apps that share little, such as games, work less well.</dd></div>
+    <div><dt>Is it safe to let an AI control my Mac?</dt><dd>It can make mistakes, so start with Preview or Ask first. You see every step, and Esc twice stops it. Avoid Super when something important is open.</dd></div>
+    <div><dt>How is it different from Siri or Shortcuts?</dt><dd>You don't build anything beforehand. You describe the result in your own words, and Seadive works out the clicks and keys in the apps you have.</dd></div>
+  </dl>
+</div></section>
+</main>
+
+<footer><div class="wrap"><span>© 2026 Asem Qaffaf</span><a href="https://github.com/asemqaffaf/seadive">Source code</a><a href="https://github.com/asemqaffaf/seadive/blob/main/LICENSE">GPL-3.0 license</a><a href="#top">Back to the surface</a></div></footer>
+
+<script>
+{
+  const shows = [["Search for the weather in Tokyo", "Opens Weather, searches for Tokyo and shows its forecast."], ["Who won the World Cup in 2022?", "Argentina won the 2022 World Cup, defeating France 4-2 on penalties."], ["Open Calculator and work out 12 × 7", "12*7 = 84"], ["Look up brisk in Dictionary", "Active, fast, and energetic."]];
+  const say = document.getElementById("say"), out = document.getElementById("out");
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    let n = 0;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    (async () => {
+      for (;;) {
+        await wait(4200);
+        const [q, a] = shows[++n % shows.length];
+        out.textContent = "";
+        for (let i = 1; i <= q.length; i++) { say.textContent = q.slice(0, i); await wait(34); }
+        await wait(700);
+        out.textContent = a;
+      }
+    })();
+  }
+}
+</script>
+</body>
+</html>

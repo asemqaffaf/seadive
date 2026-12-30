@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.3.3
+
+- The menu bar says Seadive, not Python, when the app is started from its source code.
+
+## 0.3.2
+
+- Seadive is open source under the GPL-3.0 license.
+- The bar has a new look: more room, one round button at the end, and the sea along its edge.
+
+## 0.3.1
+
+- Seadive looks for new versions in its public repository.
+- Anyone may use the app for free. See the license.
+
+## 0.3.0
+
+- HAI is now called Seadive, with a new icon, new colors and an orange pointer. Settings, records and keys from before stay in use.
+- macOS sees a new app, so it asks once more for Accessibility and Screen Recording.
+- Questions that the app in front cannot answer, such as "what events are happening around me", are looked up on the web.
+- After a search inside an app, Seadive opens the closest result instead of stopping at the list.
+- Seadive no longer types when no text field is selected, and no longer hides a side panel it needs.
+- Seadive stops and says so after five guessed steps that lead nowhere.
+
+## 0.2.0
+
+- Seadive.app runs on its own, without Python or the project folder.
+- The first start shows what is missing: Accessibility, Screen Recording and a model. Seadive can start LM Studio's server and download the model.
+- Screenshots of tasks are deleted after a week. The settings offer a day, a month or never.
+- Claude and ChatGPT can be used instead of a local model, with your own key.
+- The keys for Claude, ChatGPT and Gemini can be entered in the settings and are kept in the keychain.
+- Seadive looks for new versions and says so in the settings. It never installs anything by itself.
+- After a crash there is a report on this Mac. Nothing is sent.
+- Reasoning can be set for each kind of model.
+- "Close", "quit", "minimize" and "hide" go through macOS and are checked afterwards.
+- The bar and the chat have a new look, and the bar is ready for the next task when one is done.
