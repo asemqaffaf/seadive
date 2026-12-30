@@ -194,9 +194,27 @@ def test_reasoning_setting_reaches_a_local_model(tmp_path: Path, speed: str, rea
     assert provider.reasoning_effort == "none"  # The planner and the checks stay on at every speed.
 
 
-@pytest.mark.parametrize(("reasoning", "expected"), [("auto", None), ("off", "low"), ("high", "high"), ("xhigh", "xhigh"), ("bogus", None)])
-def test_reasoning_setting_for_gemini(reasoning: str, expected: str | None) -> None:
-    assert DesktopConfig.from_dict({"provider": "gemini", "reasoning": reasoning}).gemini_thinking() == expected
+@pytest.mark.parametrize(
+    ("speed", "reasoning", "expected"),
+    [
+        ("fast", "auto", "low"),  # Gemini's own default is high, which took 10 seconds for each step.
+        ("deliberate", "auto", "medium"),
+        ("fast", "off", "low"),
+        ("fast", "high", "high"),
+        ("fast", "xhigh", "xhigh"),
+        ("fast", "bogus", "low"),
+    ],
+)
+def test_reasoning_and_screenshots_for_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, speed: str, reasoning: str, expected: str
+) -> None:
+    monkeypatch.setattr("hai.desktop.controller._cloud_key", lambda provider: "k")
+    ctrl = DesktopController(config_path=tmp_path / "desktop.json", sessions_dir=tmp_path / "sessions")
+    ctrl.save_config({"action_speed": speed, "reasoning": reasoning, "provider": "gemini"})
+    assert ctrl._default_provider_factory(ctrl._config, None).thinking_level == expected
+    assert ctrl._config.screenshot_width() == 1440  # Small text could not be read at 1024.
+    ctrl.save_config({"provider": "lmstudio"})
+    assert ctrl._config.screenshot_width() == 1024  # A local model reads larger pictures more slowly.
 
 
 FORMAT = {

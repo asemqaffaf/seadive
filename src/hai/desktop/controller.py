@@ -508,7 +508,7 @@ class DesktopController:
         if cfg.provider == "gemini":
             return GeminiComputerUseProvider(
                 model=cfg.model or DEFAULT_GEMINI_COMPUTER_USE_MODEL,
-                thinking_level=cfg.gemini_thinking(),
+                thinking_level=cfg.cloud_effort(),  # Its own default is high: 10 seconds for each step.
                 api_key=_cloud_key("gemini"),
                 custom_instructions=cfg.custom_instructions,
             )
@@ -1115,7 +1115,7 @@ class DesktopController:
             driver = self._driver_factory(driver_name, cfg.display_index)
             gate = SafetyGate(policy=SafetyPolicy(mode="dry-run", audit_dir=audit_dir))
             gate.start_session()
-            frame = driver.screenshot(max_width=cfg.max_width)
+            frame = driver.screenshot(max_width=cfg.screenshot_width())
             demo_actions = [
                 Action(kind="click", x=700, y=275, intent="Demo crosshair: Submit button"),
                 Action(
@@ -1327,7 +1327,7 @@ class DesktopController:
             driver=driver,
             provider=provider,
             safety_gate=gate,
-            max_width=cfg.max_width,
+            max_width=cfg.screenshot_width(),
             settle_delay_sec=settle_delay,
             cancel_event=cancel_event,
             on_event=self._on_loop_event,

@@ -44,7 +44,7 @@
     ],
     claude: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
     chatgpt: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
-    gemini: CLOUD_LEVELS("Gemini's own default"),
+    gemini: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
   };
 
   let mode = "confirm";

@@ -18,6 +18,7 @@ from hai.paths import config_dir, data_dir
 from hai.safety.gate import SafetyMode, _ensure_safe_dir, write_private_bytes
 
 CLOUD_PROVIDERS = {"claude": "Claude", "chatgpt": "ChatGPT", "gemini": "Gemini"}
+GEMINI_SCREENSHOT_WIDTH = 1440  # As in Google's own examples.
 VALID_PROVIDERS = ("lmstudio", "openai-compat", *CLOUD_PROVIDERS)
 VALID_MODES: tuple[SafetyMode, ...] = ("dry-run", "confirm", "supervised-auto", "super-access")
 VALID_DRIVERS = ("macos", "mock")
@@ -203,14 +204,14 @@ class DesktopConfig:
         return "high" if self.reasoning == "xhigh" else self.reasoning
 
     def cloud_effort(self) -> str:
-        """How much Claude and ChatGPT think. They always do, so "off" is the least."""
+        """How much Claude, ChatGPT and Gemini think. They always do, so "off" is the least."""
         if self.reasoning == "auto":
             return "medium" if self.action_speed == "deliberate" else "low"
         return "low" if self.reasoning == "off" else self.reasoning
 
-    def gemini_thinking(self) -> str | None:
-        """Gemini's thinking level, or None for its own default. It cannot be turned off, so "off" is the least."""
-        return {"auto": None, "off": "low"}.get(self.reasoning, self.reasoning)
+    def screenshot_width(self) -> int:
+        """Gemini gets sharper screenshots, so that it can read small text. It takes the same time for either size."""
+        return max(self.max_width, GEMINI_SCREENSHOT_WIDTH) if self.provider == "gemini" else self.max_width
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

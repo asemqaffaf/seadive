@@ -2,6 +2,8 @@
 
 ## Next
 
+- Gemini answers faster: *Automatic* reasoning is low, as with Claude and ChatGPT, not Gemini's own default, which is high.
+- Gemini gets sharper screenshots, so that it can read small text.
 - *Delete key* in the settings removes a stored Claude, ChatGPT or Gemini key from the keychain.
 
 ## 0.3.6
