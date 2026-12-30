@@ -166,6 +166,7 @@ from hai.driver.base import (
     ScreenFrame,
     ScrollDirection,
     escape_control_chars,
+    scroll_magnitude,
     validate_action,
     validate_clicks,
     validate_norm_coord,
@@ -1312,7 +1313,7 @@ def parse_action_dict(
             "magnitude",
             required=True,
         )
-        mag = int(mag_f if mag_f is not None else 300)
+        mag = scroll_magnitude(mag_f)
         return Action(
             kind="scroll",
             x=x,

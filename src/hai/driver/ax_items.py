@@ -359,6 +359,38 @@ def front_window_area(ax: Any, bounds: Any) -> tuple[float, float, float, float]
     return _overlap(rect, (bounds.origin_x, bounds.origin_y, bounds.width, bounds.height)) if rect else None
 
 
+def _holds_more(reader: _Reader, values: dict[str, Any], rect: tuple[float, float, float, float]) -> bool:
+    """Whether the content is much longer than its box: a list on a web page, which does not say that it scrolls."""
+    children = values.get("AXChildren") or ()
+    if len(children) < 2:
+        return False
+    first, last = (reader.rect(reader.many(child)) for child in (children[0], children[-1]))
+    return bool(first and last) and last[1] + last[3] - first[1] > 1.5 * rect[3]
+
+
+def scroll_area(ax: Any, bounds: Any, x: float, y: float) -> tuple[float, float] | None:
+    """Visible width and height of what scrolls at this point of the screen: a page, a list, or else the window."""
+    system = ax.AXUIElementCreateSystemWide()
+    ax.AXUIElementSetMessagingTimeout(system, 0.3)
+    err, element = ax.AXUIElementCopyElementAtPosition(system, float(x), float(y), None)
+    if err != 0 or element is None or ax.AXUIElementGetPid(element, None)[1] == os.getpid():
+        return None
+    reader = _Reader(ax, bounds, time.monotonic() + 0.5)
+    area = None
+    while element is not None and time.monotonic() < reader.deadline:
+        values = reader.many(element)
+        role, rect = values.get("AXRole"), reader.rect(values)
+        # A page can report its full length, so it is cut off at what is around it. Tiny areas are ads and buttons.
+        if rect and rect[3] >= MIN_SCROLL_AREA:
+            if role in ("AXScrollArea", "AXWebArea", "AXWindow") or (area is None and _holds_more(reader, values, rect)):
+                area = _overlap(rect, area or (bounds.origin_x, bounds.origin_y, bounds.width, bounds.height)) or area
+        if role == "AXWindow":
+            break
+        element = reader.one(element, "AXParent")
+    return (area[2], area[3]) if area else None
+
+
+MIN_SCROLL_AREA = 100
 LOW_WINDOW = 0.4  # Of the height of the screen. Some apps open each new window a bit smaller than the last one.
 
 

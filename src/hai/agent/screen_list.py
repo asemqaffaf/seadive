@@ -17,6 +17,7 @@ from typing import Any
 
 from hai.agent.loop import SHORTCUT_INTENT, ModelFormatError
 from hai.driver.ax_items import ScreenItem
+from hai.driver.base import SCROLL_PAGE
 
 MAX_LISTED = 120
 MAX_TEXTS = 45
@@ -1329,7 +1330,8 @@ def to_raw_actions(raw: Mapping[str, Any], items: Sequence[ScreenItem]) -> list[
         # The middle of the window, or else of the screen.
         x = statistics.median(item.x for item in inside) if inside else 500.0
         y = statistics.median(item.y for item in inside) if inside else 550.0
-        return [_scroll(x, y, 500 if raw.get("direction") == "down" else -500, f"Scroll {raw.get('direction')}")]
+        direction = "down" if raw.get("direction") == "down" else "up"
+        return [{"kind": "scroll", "x": x, "y": y, "direction": direction, "magnitude": SCROLL_PAGE, "intent": f"Scroll {direction}"}]
     if kind == "add_row":
         values = [value.strip() for value in str(raw.get("cells") or "").strip().removeprefix("|").split("|")]
         filled = [(cell, value) for cell, value in zip(free_row(items), values, strict=False) if value]

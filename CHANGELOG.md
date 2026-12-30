@@ -1,9 +1,10 @@
 # Changelog
 
-## Next
+## 0.3.7
 
 - Gemini answers faster: *Automatic* reasoning is low, as with Claude and ChatGPT, not Gemini's own default, which is high.
 - Gemini gets sharper screenshots, so that it can read small text.
+- Reading a long page takes fewer steps: Seadive scrolls most of what is in view at a time, in small lists less.
 - *Delete key* in the settings removes a stored Claude, ChatGPT or Gemini key from the keychain.
 
 ## 0.3.6

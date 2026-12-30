@@ -19,9 +19,10 @@ from typing import Any
 from PIL import Image
 
 from hai.driver import running_apps
-from hai.driver.ax_items import ScreenItem, enlarge_low_window, front_window_area, name_empty_cells, read_front_items, selected_cells
+from hai.driver.ax_items import ScreenItem, enlarge_low_window, front_window_area, name_empty_cells, read_front_items, scroll_area, selected_cells
 from hai.driver.base import (
     OWN_EVENT_MARK,
+    SCROLL_PAGE,
     MouseButton,
     ScreenFrame,
     ScrollDirection,
@@ -1465,6 +1466,15 @@ class MacOSLocalDriver:
             self._drag_start_pt = None
             self._held_buttons.discard(button)
 
+    def _page_length(self, x_norm: float, y_norm: float, direction: ScrollDirection) -> int:
+        """Most of what is visible there, so that the last lines stay in view and nothing is skipped."""
+        try:
+            ax, _ = self._load_ax()
+            area = scroll_area(ax, self.get_display_bounds(), *self._norm_to_point(x_norm, y_norm)) if ax is not None else None
+        except Exception:
+            area = None
+        return round(area[direction in ("up", "down")] * 0.8) if area else 500
+
     def scroll(
         self,
         x_norm: float,
@@ -1474,7 +1484,7 @@ class MacOSLocalDriver:
     ) -> None:
         q = self._q()
         self.move_mouse(x_norm, y_norm)
-        pixels = max(1, abs(int(magnitude)))
+        pixels = self._page_length(x_norm, y_norm, direction) if magnitude == SCROLL_PAGE else max(1, abs(int(magnitude)))
         dy = pixels if direction == "up" else (-pixels if direction == "down" else 0)
         dx = pixels if direction == "left" else (-pixels if direction == "right" else 0)
         ev = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 2, dy, dx)

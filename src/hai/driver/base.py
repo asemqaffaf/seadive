@@ -327,6 +327,15 @@ class ScreenFrame:
     timestamp_ms: int
 
 
+SCROLL_PAGE = 0  # As the magnitude: almost as far as the part of the window under the mouse is high.
+USUAL_SCROLL = 300  # What models give when they just want to see more. It takes three steps for one page.
+
+
+def scroll_magnitude(asked: float | None) -> int:
+    """How far to scroll. A model waits seconds for each step, so "a bit further" means to the next part of the page."""
+    return SCROLL_PAGE if asked is None or int(asked) == USUAL_SCROLL else int(asked)
+
+
 @dataclass(frozen=True)
 class Action:
     """Driver-agnostic action using normalized [0, 1000] screen coordinates."""
@@ -373,7 +382,7 @@ class Action:
         elif self.kind == "scroll":
             detail = (
                 f"scroll(x={self.x}, y={self.y}, direction={self.direction}, "
-                f"magnitude={self.magnitude})"
+                f"magnitude={self.magnitude or 'page'})"
             )
         elif self.kind == "type_text":
             full_text = self.text or ""

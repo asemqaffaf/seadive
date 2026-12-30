@@ -17,7 +17,9 @@ from hai.driver.base import (
     Action,
     MouseButton,
     ScreenFrame,
+    USUAL_SCROLL,
     ScrollDirection,
+    scroll_magnitude,
     validate_norm_coord,
 )
 
@@ -150,13 +152,13 @@ def parse_gemini_function_call(
         if raw_dir not in ("up", "down", "left", "right"):
             raise ValueError(f"Invalid scroll direction: {raw_dir!r}")
         direction: ScrollDirection = raw_dir  # type: ignore[assignment]
-        raw_mag = arguments.get("magnitude_in_pixels", arguments.get("magnitude", 300))
+        raw_mag = arguments.get("magnitude_in_pixels", arguments.get("magnitude", USUAL_SCROLL))
         if isinstance(raw_mag, bool):
             raise ValueError(f"Invalid scroll magnitude: {raw_mag!r}")
         mag_f = float(raw_mag)
         if not math.isfinite(mag_f):
             raise ValueError(f"Scroll magnitude must be finite, got {raw_mag!r}")
-        magnitude = int(mag_f)
+        magnitude = scroll_magnitude(mag_f)
         return Action(
             kind="scroll",
             x=_strict_coord(arguments.get("x"), "x", default=500.0),
