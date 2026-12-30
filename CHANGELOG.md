@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- The About window shows Seadive's icon, version and license when the app is started from its source code.
+
 ## 0.3.3
 
 - The menu bar says Seadive, not Python, when the app is started from its source code.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -24,6 +25,9 @@ UI_DIR = Path(__file__).resolve().parent / "ui"
 
 FULL_WIDTH = 460
 FULL_HEIGHT = 480
+SHOWN_BY_MACOS = (
+    "CFBundleName", "CFBundleDisplayName", "CFBundleVersion", "CFBundleShortVersionString", "NSHumanReadableCopyright",
+)  # fmt: skip
 HUD_WIDTH = 640
 HUD_HEIGHT_COMPACT = 64
 HUD_HEIGHT_CHAT = 140  # Until the page tells how much room the chat needs.
@@ -289,20 +293,38 @@ def _bar_visible(state: Mapping[str, Any], *, pointer_shown: bool, opened: bool)
 
 
 def _name_macos_app() -> None:
-    """Show "Seadive" in the menu bar. The development app runs inside Python's own app, whose name macOS would show."""
+    """Show Seadive's name, version and icon. The development app runs inside Python's own app, so macOS shows Python's."""
     if sys.platform != "darwin":
         return
     try:
-        from Foundation import NSBundle, NSProcessInfo
+        import objc
+        from AppKit import NSApplication, NSImage
+        from Foundation import NSBundle, NSData, NSProcessInfo
+
+        from hai.desktop.brand import app_icon
+        from hai.desktop.bundle import BUNDLE_ID, app_info
 
         bundle = NSBundle.mainBundle()
+        if bundle.bundleIdentifier() == BUNDLE_ID:
+            return  # The standalone app has all of this already.
+        ours = app_info()
         for info in (bundle.infoDictionary(), bundle.localizedInfoDictionary()):
             if info is not None:
-                info["CFBundleName"] = "Seadive"
-                info["CFBundleDisplayName"] = "Seadive"
+                for key in SHOWN_BY_MACOS:
+                    info[key] = ours[key]
         NSProcessInfo.processInfo().setProcessName_("Seadive")
+        png = io.BytesIO()
+        app_icon(512).save(png, format="PNG")
+        icon = NSImage.alloc().initWithData_(NSData.dataWithBytes_length_(png.getvalue(), len(png.getvalue())))
+        NSApplication.sharedApplication().setApplicationIconImage_(icon)
+
+        def about(app: Any, _sender: Any) -> None:
+            app.orderFrontStandardAboutPanelWithOptions_({"ApplicationIcon": icon})
+
+        # The About window takes the icon from the bundle, so it has to be given ours.
+        objc.classAddMethod(NSApplication, b"orderFrontStandardAboutPanel:", about)
     except Exception:
-        pass  # Only the name is wrong then.
+        pass  # Only the name or the icon is wrong then.
 
 
 def _set_macos_bar_visible(visible: bool) -> None:

@@ -78,6 +78,7 @@ def app_info() -> dict[str, object]:
         "CFBundleShortVersionString": BUNDLE_VERSION,
         "CFBundlePackageType": "APPL",
         "CFBundleExecutable": "Seadive",
+        "NSHumanReadableCopyright": "© 2026 Asem Qaffaf. Free software under the GPL-3.0 license.",
         "LSMinimumSystemVersion": "14.5",
         "NSHighResolutionCapable": True,
         "NSScreenCaptureUsageDescription": "Seadive looks at the screen to do what you ask.",

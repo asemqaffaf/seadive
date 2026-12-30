@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from hai import paths
 from hai.agent.shortcuts import small_talk
 from hai.desktop import brand, keychain
 from hai.desktop.bundle import BUNDLE_ID, app_info
+from hai.desktop.window import SHOWN_BY_MACOS
 
 
 def test_a_new_mac_gets_the_new_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,9 +78,13 @@ def test_it_listens_to_its_name(said: str) -> None:
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
 def test_the_menu_bar_says_seadive_when_python_runs_the_app() -> None:
     code = (
-        "from hai.desktop.window import _name_macos_app; _name_macos_app();"
-        "from Foundation import NSBundle, NSProcessInfo;"
-        "print(NSBundle.mainBundle().infoDictionary()['CFBundleName'], NSProcessInfo.processInfo().processName())"
+        "from hai.desktop.window import SHOWN_BY_MACOS, _name_macos_app; _name_macos_app();"
+        "from Foundation import NSBundle, NSProcessInfo; import json;"
+        "info = NSBundle.mainBundle().infoDictionary();"
+        "print(json.dumps([{key: info[key] for key in SHOWN_BY_MACOS}, NSProcessInfo.processInfo().processName()]))"
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
-    assert done.stdout.split() == ["Seadive", "Seadive"]
+    shown, process = json.loads(done.stdout)
+    assert shown == {key: app_info()[key] for key in SHOWN_BY_MACOS}
+    assert process == "Seadive"
+    assert "Python" not in done.stdout
