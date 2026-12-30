@@ -10,9 +10,16 @@ Seadive does tasks on your Mac. You type or say what you want in a small bar, an
 
 You need a Mac with Apple silicon, macOS 14.5 or later, 16 GB of memory and about 4 GB of free space for the model.
 
-1. Download the zip from the [newest release](https://github.com/asemqaffaf/seadive/releases/latest), unzip it and move Seadive to Applications.
-2. Open it. Seadive is not signed by Apple yet, so macOS refuses the first time: open *System Settings → Privacy & Security* and click *Open Anyway*.
-3. Seadive shows what is still missing: two permissions of macOS, LM Studio and a model.
+1. Open Terminal, paste this line and press Return:
+
+   ```sh
+   curl -fsSL https://asemqaffaf.github.io/seadive/install.sh | sh
+   ```
+
+   It downloads the newest release from GitHub, compares its checksum and puts Seadive in Applications. It needs no password and changes no setting of macOS. Seadive is not checked by Apple yet, so [read the script](site/install.sh) first if you like. The same line installs an update.
+2. Open Seadive. It shows what is still missing: two permissions of macOS, LM Studio and a model.
+
+You can also download the zip from the [newest release](https://github.com/asemqaffaf/seadive/releases/latest) and move Seadive to Applications. After a download in the browser, macOS refuses to open it the first time: open *System Settings → Privacy & Security* and click *Open Anyway*.
 
 Press ⌘⇧Space to open the bar. Press Esc twice, or move the mouse, to stop Seadive.
 

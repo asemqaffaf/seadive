@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "seadive"
-version = "0.3.3"
+version = "0.3.4"
 description = "Does tasks on your Mac: you say what you want, and it works in your apps."
 readme = "README.md"
 license = "GPL-3.0-only"

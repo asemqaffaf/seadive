@@ -90,6 +90,9 @@ kbd { display: inline-block; padding: 0 9px; border-radius: 7px; background: var
 .install li::marker { font-weight: 700; color: #b4470c; }
 .install ul { padding-left: 1.1em; display: grid; gap: 9px; }
 .install h3 { margin-bottom: 14px; }
+.cmd { display: flex; align-items: center; gap: 10px; margin: 12px 0; padding: 8px 8px 8px 16px; border-radius: 14px; background: #06222d; color: #e9f6f4; }
+.cmd code { flex: 1; min-width: 0; overflow-wrap: anywhere; font: 14px/1.6 ui-monospace, Menlo, monospace; }
+.cmd button { flex: none; padding: 7px 14px; border: 0; border-radius: 9px; background: #ffc79e; color: #06222d; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
 .install .get { grid-column: 1 / -1; margin-top: 0; }
 
 footer { background: var(--abyss); color: #b7cfd2; padding-block: 34px; font-size: 15px; }
@@ -115,7 +118,7 @@ footer span { margin-right: auto; }
 .faq dd { margin-top: 8px; }
 @media (max-width: 760px) { .faq dl { grid-template-columns: minmax(0, 1fr); } }
 </style>
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Seadive", "url": "https://asemqaffaf.github.io/seadive/", "image": "https://asemqaffaf.github.io/seadive/icon.png", "description": "A free, open-source AI agent that does tasks in the apps on your Mac, with a local model or your own key.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "macOS 14.5 or later", "processorRequirements": "Apple silicon", "softwareVersion": "0.3.3", "downloadUrl": "https://github.com/asemqaffaf/seadive/releases/latest", "license": "https://www.gnu.org/licenses/gpl-3.0.html", "author": {"@type": "Person", "name": "Asem Qaffaf", "url": "https://github.com/asemqaffaf"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Seadive", "url": "https://asemqaffaf.github.io/seadive/", "image": "https://asemqaffaf.github.io/seadive/icon.png", "description": "A free, open-source AI agent that does tasks in the apps on your Mac, with a local model or your own key.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "macOS 14.5 or later", "processorRequirements": "Apple silicon", "softwareVersion": "0.3.4", "downloadUrl": "https://github.com/asemqaffaf/seadive/releases/latest", "license": "https://www.gnu.org/licenses/gpl-3.0.html", "author": {"@type": "Person", "name": "Asem Qaffaf", "url": "https://github.com/asemqaffaf"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
 </head>
 <body>
 
@@ -129,7 +132,7 @@ footer span { margin-right: auto; }
   <div class="wrap">
     <h1>Say it once. Seadive does it on your Mac.</h1>
     <p>Seadive is a free, open-source AI agent for macOS. Type or speak a task in a small bar, and it opens the apps, clicks, types and reads the result while you watch.</p>
-    <div class="get"><a class="btn" href="#install" data-download>Download for Mac</a><small>Version 0.3.3. Apple silicon, macOS 14.5 or later.</small></div>
+    <div class="get"><a class="btn" href="#install" data-download>Download for Mac</a><small>Version 0.3.4. Apple silicon, macOS 14.5 or later.</small></div>
   </div>
   <svg class="sea" viewBox="0 0 1440 620" preserveAspectRatio="xMaxYMin slice" aria-hidden="true">
     <defs>
@@ -195,8 +198,10 @@ footer span { margin-right: auto; }
 <section class="install" id="install"><div class="wrap">
   <h2>Install Seadive</h2>
   <div><ol>
-    <li>Download the zip, open it and move Seadive to Applications.</li>
-    <li>Open Seadive. Apple has not checked this app, so macOS refuses the first time. If you want to go on, open System Settings, then Privacy &amp; Security, and click Open Anyway.</li>
+    <li>Open Terminal, paste this line and press Return. It downloads Seadive from GitHub, compares the checksum and puts it in Applications.
+      <div class="cmd"><code id="cmd">curl -fsSL https://asemqaffaf.github.io/seadive/install.sh | sh</code><button type="button" id="copy">Copy</button></div>
+      Apple has not checked this app. <a href="https://github.com/asemqaffaf/seadive/blob/main/site/install.sh">Read the script</a> first if you like.</li>
+    <li>Open Seadive from Applications.</li>
     <li>Follow the short list in the app: allow Accessibility and Screen Recording, then get LM Studio and a model, or add a key.</li>
     <li>Press <kbd>⌘ ⇧ Space</kbd> and say what you want.</li>
   </ol></div>
@@ -208,7 +213,7 @@ footer span { margin-right: auto; }
     <li>It makes mistakes. Keep it on Ask first for anything that matters.</li>
     <li>It stops at “I am not a robot” checks and leaves them to you.</li>
   </ul></div>
-  <div class="get"><a class="btn" href="https://github.com/asemqaffaf/seadive/releases/download/v0.3.3/Seadive-0.3.3.zip" id="download">Download Seadive 0.3.3</a><small>Zip, 36 MB</small></div>
+  <div class="get"><a class="btn" href="https://github.com/asemqaffaf/seadive/releases/download/v0.3.4/Seadive-0.3.4.zip" id="download">Download the zip instead</a><small>Version 0.3.4, 36 MB. After a download in the browser, macOS refuses to open Seadive the first time. If you want to go on, open System Settings, then Privacy &amp; Security, and click Open Anyway.</small></div>
 </div></section>
 
 <section class="faq" id="questions"><div class="wrap">
@@ -225,6 +230,14 @@ footer span { margin-right: auto; }
 
 <footer><div class="wrap"><span>© 2026 Asem Qaffaf</span><a href="https://github.com/asemqaffaf/seadive">Source code</a><a href="https://github.com/asemqaffaf/seadive/blob/main/LICENSE">GPL-3.0 license</a><a href="#top">Back to the surface</a></div></footer>
 
+<script>
+document.getElementById("copy").addEventListener("click", async (ev) => {
+  try {
+    await navigator.clipboard.writeText(document.getElementById("cmd").textContent);
+    ev.target.textContent = "Copied";
+  } catch { getSelection().selectAllChildren(document.getElementById("cmd")); }
+});
+</script>
 <script>
 {
   const shows = [["Search for the weather in Tokyo", "Opens Weather, searches for Tokyo and shows its forecast."], ["Who won the World Cup in 2022?", "Argentina won the 2022 World Cup, defeating France 4-2 on penalties."], ["Open Calculator and work out 12 × 7", "12*7 = 84"], ["Look up brisk in Dictionary", "Active, fast, and energetic."]];

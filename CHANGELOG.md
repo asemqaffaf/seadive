@@ -1,7 +1,8 @@
 # Changelog
 
-## Next
+## 0.3.4
 
+- One line in Terminal installs Seadive, without the detour through System Settings.
 - While you speak, the bar follows your newest words when they are longer than the bar.
 - Steps start sooner: Seadive reads a window once for each decision, not up to three times.
 - The pointer looks like the icon: the same arrow dives to where Seadive acts, with a label in the colors of the sea.
