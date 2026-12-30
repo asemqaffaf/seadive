@@ -166,6 +166,10 @@ def test_cloud_keys_go_to_the_keychain_and_never_into_the_file(tmp_path: Path, m
         assert result["ok"] and result["has_cloud_key"] and stored[provider] == f"key-{provider}"
         assert "key-" not in (tmp_path / "desktop.json").read_text() and "key-" not in str(result)
     assert not ctrl.save_config({"cloud_key": "a\nb"})["ok"]
+    # "Delete key" sends an empty key: only the key of that service goes away.
+    result = ctrl.save_config({"cloud_key": "", "provider": "gemini"})
+    assert result["ok"] and not result["has_cloud_key"]
+    assert stored == {"claude": "key-claude", "chatgpt": "key-chatgpt", "gemini": ""}
     assert not ctrl.save_config({"cloud_key": "abc", "provider": "lmstudio"})["ok"]
 
 

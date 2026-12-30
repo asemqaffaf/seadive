@@ -151,6 +151,9 @@
   function noteCloudKey(hasKey) {
     const provider = $("provider-select").value;
     $("cloud-key-input").placeholder = hasKey ? "Stored" : "Paste your key";
+    show($("btn-key-page"), !hasKey);
+    show($("btn-key-delete"), hasKey);
+    $("btn-key-delete").textContent = "Delete key";
     if (!hasKey) connectionNote(`Enter your ${CLOUD[provider].name} key under More`, "err");
     else checkConnection(); // Also lists the models that this key can use.
   }
@@ -585,6 +588,22 @@
       checkConnection();
     });
     $("btn-key-page").addEventListener("click", call("open_key_page"));
+    $("btn-key-delete").addEventListener("click", async () => {
+      // The services show a key only once, so it takes a second click.
+      const button = $("btn-key-delete");
+      if (button.textContent === "Delete key") {
+        button.textContent = "Really delete?";
+        setTimeout(() => (button.textContent = "Delete key"), 4000);
+        return;
+      }
+      const res = await save({ provider: $("provider-select").value, cloud_key: "" });
+      if (!res || !res.ok) return;
+      if (res.has_cloud_key) return note("This key comes from your shell, not from Seadive.", true);
+      note("Key deleted");
+      fillModels([], $("model-select").value);
+      noteCloudKey(false);
+      checkSetup();
+    });
     $("cloud-key-input").addEventListener("change", async () => {
       const res = await save({ provider: $("provider-select").value, cloud_key: $("cloud-key-input").value });
       if (!res || !res.ok) return;

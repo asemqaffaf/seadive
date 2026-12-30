@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- *Delete key* in the settings removes a stored Claude, ChatGPT or Gemini key from the keychain.
+
 ## 0.3.6
 
 - Gemini no longer stops after the first step: it gets each screenshot as PNG, the only kind it accepts there.
