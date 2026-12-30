@@ -16,6 +16,8 @@ BUOY: RGB = (255, 122, 47)  # The pointer: the one warm color, so it stands out 
 
 # The pointer: its tip, a wing, the notch, the other wing. y grows downward.
 ARROW = ((0.0, 0.0), (27.0, 10.0), (15.0, 15.0), (10.0, 27.0))
+# What it leaves behind: x, y and radius, measured from the tip like the arrow.
+BUBBLES = tuple((x / 14.2, y / 14.2, r / 14.2) for x, y, r in ((324, 292, 22), (384, 232, 13), (270, 358, 12)))
 
 
 def _mix(a: RGB, b: RGB, share: float) -> RGB:
@@ -61,11 +63,11 @@ def app_icon(size: int = 1024) -> Image.Image:
     # The air above the surface, with one long wave.
     wave = [(x, (330 + 20 * math.sin(x / big * 2 * math.pi * 1.15 + 0.5)) * unit) for x in range(0, big + 1, 4)]
     draw.polygon([(0, 0), *wave, (big, 0)], fill=(*FOAM, 255))
-    # Bubbles on the way down.
-    for x, y, r in ((398, 470, 22), (338, 530, 13), (452, 404, 12)):
-        draw.ellipse([(x - r) * unit, (y - r) * unit, (x + r) * unit, (y + r) * unit], fill=(*FOAM, 235))
-    # The arrow points down to the right: its tip leads.
+    # The arrow points down to the right: its tip leads, and bubbles stay behind.
     scale, tip = 14.2 * unit, (722 * unit, 762 * unit)
+    for dx, dy, radius in BUBBLES:
+        x, y, r = tip[0] - dx * scale, tip[1] - dy * scale, radius * scale
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=(*FOAM, 235))
     arrow = [(tip[0] - x * scale, tip[1] - y * scale) for x, y in ARROW]
     shade = Image.new("RGBA", art.size)
     ImageDraw.Draw(shade).polygon([(x, y + 16 * unit) for x, y in arrow], fill=(*ABYSS, 130))

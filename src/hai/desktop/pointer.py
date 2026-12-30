@@ -1,4 +1,4 @@
-"""Seadive's own pointer on screen: an orange arrow where Seadive acts, with its status and a Stop button.
+"""Seadive's own pointer on screen: the arrow of its icon, diving to where Seadive acts, with its status and a Stop button.
 
 It stands in for the command bar while Seadive works; clicking the status opens the bar again.
 
@@ -13,12 +13,13 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from hai.desktop.brand import ABYSS, ARROW, BUOY
+from hai.desktop.brand import ABYSS, ARROW, BUBBLES, BUOY, DEEP, FOAM, LAGOON
 
 Point = tuple[float, float]
 Rect = tuple[float, float, float, float]  # x, y, width, height; y grows downward
 
-ARROW_SIZE = 72.0
+ARROW_SIZE = 76.0
+ARROW_SCALE = 1.15
 LABEL_HEIGHT = 34.0
 LABEL_GAP = 20.0
 EDGE = 8.0
@@ -240,35 +241,45 @@ def _build_ui(
         panel.contentView().setWantsLayer_(True)
         return panel
 
-    orange = _color(*BUOY)
+    def _circle(x: float, y: float, radius: float) -> Any:
+        return Quartz.CGPathCreateWithEllipseInRect(
+            Quartz.CGRectMake(x - radius, y - radius, 2 * radius, 2 * radius), None
+        )
 
-    # Arrow: its tip is the center of the window, inside a soft halo.
+    def _shape(path: Any, fill: Any, line: Any = None, width: float = 0.0) -> Any:
+        layer = Quartz.CAShapeLayer.layer()
+        layer.setPath_(path)
+        layer.setFillColor_(fill.CGColor() if fill is not None else None)
+        layer.setStrokeColor_(line.CGColor() if line is not None else None)
+        layer.setLineWidth_(width)
+        layer.setLineJoin_(Quartz.kCALineJoinRound)
+        return layer
+
+    # Arrow, as in the icon: it dives down to the right. Its tip is the center of the window.
     arrow = _panel(ARROW_SIZE, ARROW_SIZE)
     arrow.setIgnoresMouseEvents_(True)
     arrow.setHasShadow_(False)
     root = arrow.contentView().layer()
     center = ARROW_SIZE / 2
-    ring = Quartz.CAShapeLayer.layer()
-    ring.setFrame_(Quartz.CGRectMake(center - 16, center - 16, 32, 32))
-    ring.setPath_(Quartz.CGPathCreateWithEllipseInRect(Quartz.CGRectMake(0, 0, 32, 32), None))
-    ring.setFillColor_(_color(*BUOY, 0.26).CGColor())
-    root.addSublayer_(ring)
+    # The ripple where it meets the water.
+    root.addSublayer_(_shape(_circle(center, center, 15), _color(*LAGOON, 0.22), _color(*LAGOON, 0.9), 1.5))
 
-    shape = Quartz.CGPathCreateMutable()
+    path = Quartz.CGPathCreateMutable()
     for index, (dx, dy) in enumerate(ARROW):
         step = Quartz.CGPathMoveToPoint if index == 0 else Quartz.CGPathAddLineToPoint
-        step(shape, None, center + dx, center - dy)
-    Quartz.CGPathCloseSubpath(shape)
-    body = Quartz.CAShapeLayer.layer()
-    body.setPath_(shape)
-    body.setFillColor_(orange.CGColor())
-    body.setStrokeColor_(AppKit.NSColor.whiteColor().CGColor())
-    body.setLineWidth_(2.5)
-    body.setLineJoin_(Quartz.kCALineJoinRound)
-    body.setShadowOpacity_(0.35)
-    body.setShadowRadius_(4.0)
-    body.setShadowOffset_(Quartz.CGSizeMake(0, -2))
-    root.addSublayer_(body)
+        step(path, None, center - dx * ARROW_SCALE, center + dy * ARROW_SCALE)
+    Quartz.CGPathCloseSubpath(path)
+    # A light edge and a shadow, so the arrow stands out on light and dark windows.
+    edge = _shape(path, _color(*FOAM), _color(*FOAM), 6.5)
+    edge.setShadowColor_(_color(*ABYSS).CGColor())
+    edge.setShadowOpacity_(0.45)
+    edge.setShadowRadius_(3.5)
+    edge.setShadowOffset_(Quartz.CGSizeMake(0, -2))
+    root.addSublayer_(edge)
+    root.addSublayer_(_shape(path, _color(*BUOY), _color(*BUOY), 3.0))
+    for dx, dy, radius in BUBBLES:  # Bigger than in the icon: they are tiny here.
+        spot = _circle(center - dx * ARROW_SCALE - 1.5, center + dy * ARROW_SCALE + 1.5, radius + 1.1)
+        root.addSublayer_(_shape(spot, _color(*LAGOON), _color(*FOAM), 1.0))
 
     # Label: spinner, status text, Stop.
     label = _panel(200, LABEL_HEIGHT)
@@ -278,10 +289,17 @@ def _build_ui(
     label.contentView().setWantsLayer_(True)
     label.contentView().setToolTip_("Open Seadive")
     view = label.contentView()
-    view.layer().setBackgroundColor_(_color(*ABYSS, 0.96).CGColor())
+    sea = Quartz.CAGradientLayer.layer()
+    sea.setFrame_(view.bounds())
+    sea.setAutoresizingMask_(Quartz.kCALayerWidthSizable | Quartz.kCALayerHeightSizable)
+    sea.setColors_([_color(*DEEP, 0.98).CGColor(), _color(*ABYSS, 0.98).CGColor()])
+    sea.setStartPoint_(Quartz.CGPointMake(0.5, 1.0))
+    sea.setEndPoint_(Quartz.CGPointMake(0.5, 0.0))
+    sea.setCornerRadius_(LABEL_HEIGHT / 2)
+    view.layer().addSublayer_(sea)
     view.layer().setCornerRadius_(LABEL_HEIGHT / 2)
     view.layer().setBorderWidth_(1.0)
-    view.layer().setBorderColor_(_color(236, 240, 248, 0.14).CGColor())
+    view.layer().setBorderColor_(_color(*LAGOON, 0.7).CGColor())
 
     spinner = Quartz.CAShapeLayer.layer()
     spinner.setFrame_(Quartz.CGRectMake(12, LABEL_HEIGHT / 2 - 7, 14, 14))
@@ -295,7 +313,7 @@ def _build_ui(
 
     text = AppKit.NSTextField.labelWithString_("")
     text.setFont_(AppKit.NSFont.systemFontOfSize_weight_(13, AppKit.NSFontWeightMedium))
-    text.setTextColor_(_color(236, 240, 248))
+    text.setTextColor_(_color(*FOAM))
     view.addSubview_(text)
 
     stop = classes["stop"].alloc().initWithFrame_(AppKit.NSMakeRect(0, 5, 52, 24))
