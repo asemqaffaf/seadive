@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -119,15 +120,27 @@ def nearby_search(goal: str) -> str | None:
     return text[asked.end() :] if asked else text
 
 
+_INSTALLED_CACHE_TTL_SEC = 60.0
+_installed_cache: tuple[float, list[str]] = (-1e9, [])
+
+
 def installed_apps(folders: Iterable[Path] = APP_FOLDERS) -> list[str]:
     """Names of the apps installed in the usual folders."""
+    global _installed_cache
+    if folders is APP_FOLDERS:
+        now = time.monotonic()
+        if now - _installed_cache[0] < _INSTALLED_CACHE_TTL_SEC and _installed_cache[1]:
+            return list(_installed_cache[1])
     names: set[str] = {"Finder"}  # Lives in a system folder of its own.
     for folder in folders:
         try:
             names.update(path.stem for path in folder.glob("*.app"))
         except OSError:
             continue
-    return sorted(names)
+    result = sorted(names)
+    if folders is APP_FOLDERS:
+        _installed_cache = (time.monotonic(), result)
+    return list(result)
 
 
 def find_app(name: str, apps: Iterable[str]) -> str | None:
@@ -231,6 +244,56 @@ def leading_steps(goal: str, apps: Iterable[str]) -> tuple[list[dict[str, Any]],
         else:
             break
     return steps, rest
+
+
+_ANSWER_TAIL = re.compile(
+    r"^(?:(?:and\s+)?(?:then\s+)?)?(?:tell me|let me know|find(?: out)?|check|compare|show me|give me|read|what|which|who|when|where|why|how)\b",
+    re.I,
+)
+_TAIL_ACTION = re.compile(
+    r"\b(?:add|book|buy|click|close|create|delete|download|e-?mail|mail|make|message|open|order|pay|pick|play|post|press|quit|reply|save|scroll|select|send|sign in|type|write)\b",
+    re.I,
+)
+_NAMED_SITE_SEARCH = re.compile(r"search\s+(?P<site>\S+)\s+for\s+(?P<query>.+)", re.I)
+
+
+def search_and_answer(goal: str, apps: Iterable[str]) -> list[dict[str, str]] | None:
+    """Fast deterministic plan for '<search a site or the web> and <answer/compare>' requests."""
+    text = _POLITE_END.sub("", _POLITE.sub("", goal.strip().rstrip(".!?").strip()))
+    apps_list = list(apps)
+    for link in reversed(list(_LINK.finditer(text))):
+        left = text[: link.start()].strip()
+        tail = text[link.end() :].strip()
+        if not left or not tail or not _ANSWER_TAIL.match(tail) or _TAIL_ACTION.search(tail):
+            continue
+        # Ensure neither the query nor the tail names a non-browser installed app (full or short name).
+        def _app_mentioned(app: str) -> bool:
+            if is_browser(app):
+                return False
+            if re.search(rf"\b{re.escape(app)}\b", text, re.I):
+                return True
+            parts = [w for w in re.findall(r"[^\W_]+", app) if not w.isdigit()]
+            return len(parts) > 1 and re.search(rf"\b{re.escape(parts[-1])}\b", text, re.I) is not None
+
+        if any(_app_mentioned(app) for app in apps_list):
+            return None
+        if match := _SITE_SEARCH.fullmatch(left):
+            site, query = match["site"], match["query"].strip()
+            if (site.lower() in KNOWN_SITES or DOMAIN.fullmatch(site)) and not _MORE_STEPS.search(query):
+                return [{"kind": "open_website", "site": site, "search": query}, {"kind": "answer"}]
+        if match := _NAMED_SITE_SEARCH.fullmatch(left):
+            site, query = match["site"], match["query"].strip()
+            if (site.lower() in KNOWN_SITES or DOMAIN.fullmatch(site)) and not _MORE_STEPS.search(query):
+                return [{"kind": "open_website", "site": site, "search": query}, {"kind": "answer"}]
+        if match := _WEB_SEARCH.fullmatch(left):
+            query = match["query"].strip()
+            if query and not _MORE_STEPS.search(query):
+                return [{"kind": "open_website", "site": "google.com", "search": query}, {"kind": "answer"}]
+        if match := _PLAIN_SEARCH.fullmatch(left):
+            query = match["query"].strip()
+            if query and not _MORE_STEPS.search(query) and not _IN_A_PLACE.search(query):
+                return [{"kind": "open_website", "site": "google.com", "search": query}, {"kind": "answer"}]
+    return None
 
 
 def simple_command(goal: str, apps: Iterable[str]) -> dict[str, Any] | None:

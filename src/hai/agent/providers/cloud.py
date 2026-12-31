@@ -235,7 +235,8 @@ class CloudProvider(OpenAICompatibleProvider):
 class ChatGPTProvider(CloudProvider):
     service = "ChatGPT"
     default_model = DEFAULT_CHATGPT_MODEL
-    keep_open = True
+    keep_open = asks_ahead = joins_questions = True
+    connections = 2
 
     def __init__(self, *, base_url: str = CHATGPT_URL, **options: Any) -> None:
         super().__init__(base_url=base_url, **options)
@@ -300,7 +301,7 @@ class GeminiProvider(CloudProvider):
     default_model = GEMINI_MODELS[0]
     in_pixels = False
     keep_open = asks_ahead = joins_questions = True
-    connections = 2
+    connections = 4
     # Learned from Google's answers, and true for all tasks.
     _lites = ("", GEMINI_MODELS[1])  # The model that GEMINI_MODELS[0] stands for, and the one to ask if that is slow.
     _listed_at = -math.inf
@@ -517,10 +518,17 @@ class GeminiProvider(CloudProvider):
 class ClaudeProvider(CloudProvider):
     service = "Claude"
     default_model = DEFAULT_CLAUDE_MODEL
+    asks_ahead = joins_questions = True
 
     def __init__(self, *, base_url: str = CLAUDE_URL, **options: Any) -> None:
         super().__init__(base_url=base_url, **options)
         self._client: Any = None
+
+    def get_ready(self) -> None:
+        """Warm the shared Anthropic HTTP client (keeps HTTP/2 connection pool warm across tasks)."""
+        if self.api_key:
+            with contextlib.suppress(ProviderError):
+                self._client = self._client or _claude_client(self.api_key, self.base_url, self.timeout_sec)
 
     def _seen_size(self, width: int, height: int) -> tuple[int, int]:
         return seen_size(width, height)
@@ -602,12 +610,23 @@ class ClaudeProvider(CloudProvider):
         return result[0]
 
 
+_claude_clients: dict[tuple[str | None, str, float], Any] = {}
+_claude_clients_lock = threading.Lock()
+
+
 def _claude_client(api_key: str | None, base_url: str, timeout_sec: float) -> Any:
+    key = (api_key, base_url, timeout_sec)
+    with _claude_clients_lock:
+        if cached := _claude_clients.get(key):
+            return cached
     try:
         import anthropic
     except ImportError as exc:
         raise ProviderError("The part of Seadive for Claude is missing. Run `uv sync --extra claude`.") from exc
-    return anthropic.Anthropic(api_key=api_key, base_url=base_url, timeout=timeout_sec)
+    client = anthropic.Anthropic(api_key=api_key, base_url=base_url, timeout=timeout_sec)
+    with _claude_clients_lock:
+        _claude_clients[key] = client
+    return client
 
 
 def _claude_message(exc: Any) -> str:

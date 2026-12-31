@@ -473,3 +473,15 @@ def test_dhash_helper_still_works_and_annotate_drag_renders_valid_jpeg() -> None
     with Image.open(io.BytesIO(out)) as img:
         assert img.format == "JPEG"
         assert img.size == (320, 200)
+
+
+def test_async_audit_defers_annotation_and_flushes_cleanly(tmp_path: Path) -> None:
+    driver = MockDriver()
+    gate = SafetyGate(policy=SafetyPolicy(mode="super-access", audit_dir=tmp_path, async_audit=True))
+    gate.start_session()
+    frame = driver.screenshot()
+    decision = gate.evaluate(Action(kind="click", x=500, y=500, intent="Tap"), driver=driver, latest_frame=frame)
+    assert decision.allowed and decision.annotated_path is not None
+    gate.flush_audit()
+    assert decision.annotated_path.exists()
+    assert stat.S_IMODE(decision.annotated_path.stat().st_mode) == 0o600

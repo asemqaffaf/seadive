@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -252,6 +253,7 @@ class SafetyPolicy:
     failsafe_corner_px: float = 2.0
     destructive_hotkeys: tuple[frozenset[str], ...] = DEFAULT_DESTRUCTIVE_HOTKEYS
     audit_dir: Path | None = None
+    async_audit: bool = False
     lock_path: Path | None = None
     protected_pids: frozenset[int] = field(default_factory=frozenset)
 
@@ -448,6 +450,7 @@ def flush_terminal_input(fd: int | None = None) -> bool:
 def compute_dhash(image_bytes: bytes, hash_size: int = 8) -> int:
     """Compute a 64-bit perceptual difference hash (dHash) using Pillow."""
     with Image.open(io.BytesIO(image_bytes)) as img:
+        img.draft("L", (hash_size * 4, hash_size * 4))
         gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
         get_data = getattr(gray, "get_flattened_data", gray.getdata)
         pixels = list(get_data())
@@ -1131,6 +1134,8 @@ class SafetyGate:
     _held_keys: set[str] = field(default_factory=set)
     _typed_buffer: str = ""
     _audit_log_path: Path | None = None
+    _audit_pool: ThreadPoolExecutor | None = None
+    _audit_futures: list[Future[None]] = field(default_factory=list)
 
     def start_session(self) -> Path | None:
         """Initialize timers, counters, stateful trackers, and symlink-safe mode-0600 audit log."""
@@ -2142,7 +2147,12 @@ class SafetyGate:
         self.check_runtime_limits(driver)
         self._steps += 1
 
-        annotated_path = self._write_annotated_frame(self._steps, action, latest_frame)
+        annotated_path = self._write_annotated_frame(
+            self._steps,
+            action,
+            latest_frame,
+            defer=self.policy.async_audit and self._can_defer_annotation(action),
+        )
 
         def _cancelled() -> bool:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -2424,16 +2434,50 @@ class SafetyGate:
         self._write_audit(self._steps, action, decision)
         return decision
 
+    def _can_defer_annotation(self, action: Action) -> bool:
+        """Whether the annotated screenshot can be rendered off the critical path (no approval dialog needs it)."""
+        mode = self.policy.mode
+        if mode in ("super-access", "dry-run"):
+            return True
+        if mode == "supervised-auto":
+            return self.sensitivity_reason(action) is None
+        return False
+
+    def flush_audit(self) -> None:
+        """Wait for any background annotated-screenshot writes to finish."""
+        pending = list(self._audit_futures)
+        self._audit_futures.clear()
+        for fut in pending:
+            try:
+                fut.result(timeout=5.0)
+            except Exception:
+                pass
+        if self._audit_pool is not None:
+            self._audit_pool.shutdown(wait=False)
+            self._audit_pool = None
+
     def _write_annotated_frame(
         self,
         step_num: int,
         action: Action,
         frame: ScreenFrame | None,
+        *,
+        defer: bool = False,
     ) -> Path | None:
         if self.policy.audit_dir is None or frame is None:
             return None
         _ensure_safe_dir(self.policy.audit_dir)
         out = self.policy.audit_dir / f"step_{step_num:03d}_{action.kind}.jpg"
+        if defer:
+            raw = frame.image_bytes
+            if self._audit_pool is None:
+                self._audit_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hai-audit")
+
+            def _save() -> None:
+                write_private_bytes(out, annotate_action_frame(raw, action))
+
+            self._audit_futures.append(self._audit_pool.submit(_save))
+            return out
         write_private_bytes(out, annotate_action_frame(frame.image_bytes, action))
         return out
 

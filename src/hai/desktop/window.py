@@ -690,6 +690,20 @@ def launch_desktop_app(
             script = js_queue.get()
             if script is None or closing_event.is_set():
                 return
+            # Coalesce queued state-update scripts so WebKit never lags rendering stale frames.
+            if script.startswith("window.__haiUpdateState"):
+                while True:
+                    try:
+                        nxt = js_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None or closing_event.is_set():
+                        return
+                    if nxt.startswith("window.__haiUpdateState"):
+                        script = nxt
+                    else:
+                        js_queue.put(nxt)
+                        break
             if not window_ref or not ready_event.is_set():
                 continue
             try:
@@ -795,7 +809,15 @@ def launch_desktop_app(
             target_h = _compute_pill_height(has_approval, has_chat)
             if last_pill_height["h"] != target_h:
                 _apply_window_geometry(True, has_approval, has_chat)
-        payload = json.dumps(state, ensure_ascii=True)
+            # The compact bar never displays screenshots or timeline images; omit megabytes of base64.
+            push_state = {
+                **state,
+                "latest_image": None,
+                "timeline": [{**item, "annotated_image": None} for item in (state.get("timeline") or ())],
+            }
+        else:
+            push_state = state
+        payload = json.dumps(push_state, ensure_ascii=True)
         _eval_js_async(f"window.__haiUpdateState && window.__haiUpdateState({payload});")
 
     def _on_set_hud_mode(collapsed: bool, has_approval: bool) -> None:

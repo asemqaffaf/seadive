@@ -285,3 +285,30 @@ def test_short_plain_text_is_typed_one_key_at_a_time(text: str, events: list[str
     driver._sleep = lambda _s: None  # type: ignore[method-assign]
     driver.type_text(text)
     assert sent == events
+
+
+@pytest.mark.parametrize(
+    ("goal", "expected"),
+    [
+        (
+            "search for flights from berlin to rome on 8 january and tell me the cheapest one",
+            [{"kind": "open_website", "site": "google.com", "search": "flights from berlin to rome on 8 january"}, {"kind": "answer"}],
+        ),
+        (
+            "go to amazon.com, search for desk lamps and compare the top results",
+            [{"kind": "open_website", "site": "amazon.com", "search": "desk lamps"}, {"kind": "answer"}],
+        ),
+        (
+            "search wikipedia for Tokyo and tell me its population",
+            [{"kind": "open_website", "site": "wikipedia", "search": "Tokyo"}, {"kind": "answer"}],
+        ),
+        ("search for desk lamps and buy the cheapest one", None),
+        ("search for brisk in Dictionary and tell me the meaning", None),
+        ("search for sales in Excel and tell me the total", None),
+        ("search for budget in this document and tell me the total", None),
+    ],
+)
+def test_search_and_answer_plans_web_lookups_without_an_llm_call(goal: str, expected: Any) -> None:
+    from hai.agent.shortcuts import search_and_answer
+
+    assert search_and_answer(goal, [*APPS, "Dictionary"]) == expected

@@ -674,6 +674,11 @@ class DesktopController:
                     if isinstance(provider, OpenAICompatibleProvider):
                         provider.installed_apps_fn = installed_apps
                         provider.warm_up()
+                elif cfg.provider in CLOUD_PROVIDERS and (api_key or _has_cloud_key(cfg.provider)):
+                    # Free connection + model-list warmup (sends no LLM generation request).
+                    provider = self._provider_factory(cfg, api_key)
+                    if isinstance(provider, CloudProvider):
+                        provider.get_ready()
             except Exception:
                 pass  # It is only for speed.
 
@@ -1311,6 +1316,9 @@ class DesktopController:
         terminal_guard = None if is_super_access else build_approval_terminal_guard(driver)
         max_wall = None if cfg.max_wall_time <= 0 else float(cfg.max_wall_time)
         settle_delay = ACTION_SPEED_SETTLE_SEC.get(cfg.action_speed, 0.20)
+        if isinstance(driver, MacOSLocalDriver):
+            glide_profile = {"fast": (4, 0.005), "balanced": (8, 0.009), "deliberate": (16, 0.015)}
+            driver.glide_steps, driver.glide_step_sec = glide_profile.get(cfg.action_speed, (8, 0.009))
 
         def _confirm(action: Action, reason: str) -> bool:
             self._show_pointer(None)  # The approval is in the bar; keep the target visible.
@@ -1329,6 +1337,7 @@ class DesktopController:
                 startup_focus_wait_sec=0.0 if is_dry_run else self._startup_focus_wait_sec,
                 lock_wait_sec=0.0 if is_dry_run else 120.0,
                 audit_dir=audit_dir,
+                async_audit=True,
                 protected_pids=self._protected_pids,
             ),
             confirm_fn=_confirm,
@@ -1518,11 +1527,11 @@ class DesktopController:
                 outcome = event.get("outcome")
                 if isinstance(outcome, StepOutcome):
                     self._current_steps = max(self._current_steps, outcome.step)
-                    ann_img = _file_to_data_url(outcome.decision.annotated_path)
+                    ann_img = None if self._hud_collapsed else _file_to_data_url(outcome.decision.annotated_path)
                     if ann_img:
                         self._latest_image = ann_img
                         self._latest_image_caption = f"Step {outcome.step}: {outcome.action.redacted_summary()}"
-                    elif outcome.frame_after is not None:
+                    elif outcome.frame_after is not None and not self._hud_collapsed:
                         after_img = _jpeg_bytes_to_data_url(outcome.frame_after.image_bytes)
                         if after_img:
                             self._latest_image = after_img

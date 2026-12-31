@@ -48,29 +48,45 @@ def _vision() -> dict[str, Any]:
         return _classes
 
 
+def _run_text_request(handler: Any, vision: dict[str, Any]) -> list[TextLine]:
+    request = vision["VNRecognizeTextRequest"].alloc().init()
+    request.setRecognitionLevel_(0)  # Accurate; the fast level cannot read small text.
+    request.setUsesLanguageCorrection_(False)
+    done = handler.performRequests_error_([request], None)
+    if not (done[0] if isinstance(done, tuple) else done):
+        return []
+    lines = []
+    for result in request.results() or ():
+        best = result.topCandidates_(1)[0]
+        text = " ".join(str(best.string()).split())[:MAX_LINE_CHARS]
+        if text and best.confidence() >= MIN_CONFIDENCE:
+            box = result.boundingBox()  # Measured from the bottom left.
+            x = box.origin.x + box.size.width / 2
+            lines.append(TextLine(text, x, 1 - box.origin.y - box.size.height / 2, box.size.height))
+    return without_thumbnails(lines)
+
+
 def read_lines(image: bytes) -> list[TextLine]:
     """The lines of text in a picture, or an empty list if this Mac cannot read them."""
     try:
         from Foundation import NSData  # type: ignore[import-not-found]
 
         vision = _vision()
-        request = vision["VNRecognizeTextRequest"].alloc().init()
-        request.setRecognitionLevel_(0)  # Accurate; the fast level cannot read small text.
-        request.setUsesLanguageCorrection_(False)
         data = NSData.dataWithBytes_length_(image, len(image))
         handler = vision["VNImageRequestHandler"].alloc().initWithData_options_(data, None)
-        done = handler.performRequests_error_([request], None)
-        if not (done[0] if isinstance(done, tuple) else done):
-            return []
-        lines = []
-        for result in request.results() or ():
-            best = result.topCandidates_(1)[0]
-            text = " ".join(str(best.string()).split())[:MAX_LINE_CHARS]
-            if text and best.confidence() >= MIN_CONFIDENCE:
-                box = result.boundingBox()  # Measured from the bottom left.
-                x = box.origin.x + box.size.width / 2
-                lines.append(TextLine(text, x, 1 - box.origin.y - box.size.height / 2, box.size.height))
-        return without_thumbnails(lines)
+        return _run_text_request(handler, vision)
+    except Exception:
+        return []
+
+
+def read_lines_from_cgimage(cg_image: Any) -> list[TextLine]:
+    """Read text directly from a Quartz CGImage with zero JPEG encode/decode overhead."""
+    if cg_image is None:
+        return []
+    try:
+        vision = _vision()
+        handler = vision["VNImageRequestHandler"].alloc().initWithCGImage_options_(cg_image, None)
+        return _run_text_request(handler, vision)
     except Exception:
         return []
 

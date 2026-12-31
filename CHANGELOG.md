@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.10
+
+- Much faster on Mac: screenshots and text reading now use macOS directly in memory instead of launching `screencapture` or writing temp files, and startup no longer takes a second screenshot.
+- Opening apps, creating new documents, and loading websites move on as soon as they are ready instead of waiting fixed delays; mouse glides, typing, image diffing, and app listing are all much quicker.
+- Audit screenshot annotation and status-only pointer updates no longer block actions, and the collapsed bar no longer pushes megabytes of hidden screenshots to the UI.
+- Direct web search-and-answer requests and plain on-screen questions skip the planning request altogether.
+- Claude and ChatGPT now plan ahead, join follow-ups with planning, compare two screenshots in one request, and reuse pooled connections; Gemini keeps four connections warm and pre-warms at startup, and local models reuse connections too.
+
 ## 0.3.9
 
 - Gemini is faster again. Seadive asks Google's two quickest models at the same time and takes the first answer. It also plans during the first screenshot and asks one question where it asked two before.

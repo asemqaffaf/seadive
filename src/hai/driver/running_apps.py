@@ -29,6 +29,14 @@ def _apps() -> list[tuple[str, Any]]:
 
 
 def _app_pids() -> list[int]:
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID)
+        if wins:
+            return list(dict.fromkeys(int(w["kCGWindowOwnerPID"]) for w in wins if "kCGWindowOwnerPID" in w))
+    except Exception:
+        pass
     listed = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=5, check=False).stdout
     rows = (line.strip().split(None, 1) for line in listed.splitlines())
     return [int(row[0]) for row in rows if len(row) == 2 and ".app/" in row[1]]

@@ -145,6 +145,7 @@ from hai.agent.shortcuts import (
     leading_steps,
     nearby_search,
     plain_search,
+    search_and_answer,
     searches_here,
     small_talk,
 )
@@ -425,6 +426,12 @@ class _RequestDeadlineState:
             self._force_close(sock)
 
 
+_ORIGINAL_GETADDRINFO = socket.getaddrinfo
+_DNS_CACHE_TTL_SEC = 300.0
+_dns_cache: dict[tuple[str, int], tuple[float, list[Any]]] = {}
+_dns_cache_lock = threading.Lock()
+
+
 def _resolve_with_deadline(
     host: str,
     port: int,
@@ -434,6 +441,13 @@ def _resolve_with_deadline(
     remaining = state.deadline - time.monotonic()
     if state.aborted.is_set() or remaining <= 0:
         raise TimeoutError(f"LLM server request exceeded total timeout of {state.timeout_sec}s")
+
+    use_cache = socket.getaddrinfo is _ORIGINAL_GETADDRINFO
+    if use_cache:
+        with _dns_cache_lock:
+            cached = _dns_cache.get((host, port))
+            if cached is not None and time.monotonic() - cached[0] < _DNS_CACHE_TTL_SEC:
+                return cached[1]
 
     result_box: list[Any] = []
     error_box: list[BaseException] = []
@@ -459,6 +473,9 @@ def _resolve_with_deadline(
 
     if error_box:
         raise error_box[0]
+    if use_cache and result_box[0]:
+        with _dns_cache_lock:
+            _dns_cache[(host, port)] = (time.monotonic(), result_box[0])
     return result_box[0]
 
 
@@ -744,14 +761,16 @@ def _http_json(
     state = _RequestDeadlineState(timeout_sec)
     if on_start is not None:
         on_start(state)
-    http_handler, https_handler = _make_deadline_handlers(state)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-        http_handler,
-        https_handler,
-    )
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = None
+    if not keep_open:
+        http_handler, https_handler = _make_deadline_handlers(state)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            http_handler,
+            https_handler,
+        )
 
     # U9: Hard wall-clock deadline timer closes the socket even during slow headers/500s/chunks.
     timer = threading.Timer(timeout_sec, state.abort)
@@ -760,7 +779,7 @@ def _http_json(
 
     try:
         remaining = max(0.001, state.deadline - time.monotonic())
-        with _open_and_keep(req, state) if keep_open else opener.open(req, timeout=remaining) as resp:
+        with _open_and_keep(req, state) if keep_open else opener.open(req, timeout=remaining) as resp:  # type: ignore[union-attr]
             raw_bytes = _read_bounded_response(
                 resp,
                 state=state,
@@ -1650,7 +1669,7 @@ FOLLOW_UP_AND_PLAN_FORMAT = _joined_format("request_and_plan", FOLLOW_UP_RESPONS
 class OpenAICompatibleProvider:
     """AgentProvider for LM Studio, Ollama, vLLM, and other OpenAI-compatible LAN vision servers."""
 
-    keep_open = False  # Whether the connection stays open for the next request.
+    keep_open = True  # Reuse TCP/TLS connections across turns to eliminate handshake overhead.
     asks_ahead = False  # Whether to ask two things at once. A model on this Mac would only get slower.
     joins_questions = False  # Whether to ask one bigger question instead of two in a row. A small model would mix them up.
 
@@ -1959,6 +1978,10 @@ class OpenAICompatibleProvider:
                 return opening
         if searches_here(goal):
             return [{"kind": "on_screen", "task": goal}]  # The user wants to see it there, not to be told about it.
+        if not self.custom_instructions and (sa := search_and_answer(goal, apps)):
+            return sa
+        if not self.custom_instructions and only_asks(goal) and points_here(goal) and not apps_named_in(goal, apps):
+            return [{"kind": "answer"}]
         query = plain_search(goal) if not self.custom_instructions and not is_browser(front) else None
         if query and not apps_named_in(goal, apps) and (front is None or self._makes_documents()):
             return [{"kind": OPEN_WEBSITE_KIND, "site": "google.com", "search": query}]  # Not in the text that happens to be open.
@@ -2295,6 +2318,9 @@ class OpenAICompatibleProvider:
                 answer, _ = self._answer(question, frame)
                 if answer and not _NOT_SHOWN.search(answer):
                     self.request = self.request or goal
+                    if callable(drop := getattr(self, "_drop", None)):
+                        with contextlib.suppress(Exception):
+                            drop()
                     return AgentTurnResult(done=True, final_text=answer)
                 self._looked_at = frame
             if early is not None and early[0] != goal:

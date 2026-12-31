@@ -19,7 +19,7 @@ from typing import Any
 from PIL import Image
 
 from hai.driver import running_apps
-from hai.driver.ax_items import ScreenItem, enlarge_low_window, front_window_area, name_empty_cells, read_front_items, scroll_area, selected_cells
+from hai.driver.ax_items import ScreenItem, enlarge_low_window, front_app_and_window_area, front_window_area, name_empty_cells, read_front_items, scroll_area, selected_cells
 from hai.driver.base import (
     OWN_EVENT_MARK,
     SCROLL_PAGE,
@@ -34,7 +34,7 @@ from hai.driver.base import (
 )
 from hai.driver.front_app import focused_app
 from hai.driver.menu_commands import MenuCommand, close_open_menu, press_command, read_commands
-from hai.driver.visible_text import add_visible_text, read_lines
+from hai.driver.visible_text import add_visible_text, read_lines, read_lines_from_cgimage
 
 # Offsets, in thousandths of the screen, where `get_labels_near` looks around a click.
 LABEL_SCAN_X = tuple(range(-60, 61, 6))
@@ -528,6 +528,14 @@ class MacOSLocalDriver:
     if unavailable).
     """
 
+    glide_steps: int = GLIDE_STEPS
+    glide_step_sec: float = GLIDE_STEP_SEC
+    type_delay_sec: float = 0.004
+    _custom_quartz: bool = False
+    _last_capture_cursor_free: bool = False
+    _bounds_cache: tuple[float, int, DisplayBounds] | None = None
+    _menu_may_be_open: bool = False
+
     def __init__(
         self,
         *,
@@ -535,6 +543,9 @@ class MacOSLocalDriver:
         include_cursor: bool = True,
         drag_steps: int = 12,
         drag_step_delay: float = 0.008,
+        glide_steps: int = GLIDE_STEPS,
+        glide_step_sec: float = GLIDE_STEP_SEC,
+        type_delay_sec: float = 0.004,
         quartz: Any | None = None,
         ax: Any | None = None,
         frontmost_app_fn: Callable[[], tuple[int | None, str | None]] | None = None,
@@ -547,7 +558,11 @@ class MacOSLocalDriver:
         self.include_cursor = include_cursor
         self.drag_steps = max(2, int(drag_steps))
         self.drag_step_delay = drag_step_delay
+        self.glide_steps = max(1, int(glide_steps))
+        self.glide_step_sec = max(0.0, float(glide_step_sec))
+        self.type_delay_sec = max(0.0, float(type_delay_sec))
         self._quartz = quartz
+        self._custom_quartz = quartz is not None
         self._ax = ax
         self._frontmost_app_fn = frontmost_app_fn
         self._app_at_point_fn = app_at_point_fn
@@ -559,6 +574,9 @@ class MacOSLocalDriver:
         self._drag_start_pt: tuple[float, float] | None = None
         self.last_focus_error: str | None = None
         self._window_server_connected = False
+        self._last_capture_cursor_free = False
+        self._bounds_cache: tuple[float, int, DisplayBounds] | None = None
+        self._menu_may_be_open = False
         # Minor #5: TTL cache for ps metadata so pointer lookups stay fast even with 15+ open apps.
         self._ppid_cache: dict[int, tuple[float, int | None]] = {}
         self._comm_cache: dict[int, tuple[float, str | None]] = {}
@@ -966,14 +984,22 @@ class MacOSLocalDriver:
 
     def get_display_bounds(self) -> DisplayBounds:
         """Return logical point bounds for the target display."""
+        if not self._custom_quartz:
+            now = time.monotonic()
+            cached = self._bounds_cache
+            if cached is not None and cached[1] == self.display_index and now - cached[0] < 2.0:
+                return cached[2]
         q = self._q()
         rect = q.CGDisplayBounds(self._display_id())
-        return DisplayBounds(
+        bounds = DisplayBounds(
             origin_x=float(rect.origin.x),
             origin_y=float(rect.origin.y),
             width=float(rect.size.width),
             height=float(rect.size.height),
         )
+        if not self._custom_quartz:
+            self._bounds_cache = (time.monotonic(), self.display_index, bounds)
+        return bounds
 
     def get_all_display_bounds(self) -> list[DisplayBounds]:
         """Return logical point bounds for all active displays (for multi-monitor fail-safe corner)."""
@@ -1057,6 +1083,75 @@ class MacOSLocalDriver:
         q = self._q()
         q.CGEventPost(q.kCGHIDEventTap, event)
 
+    def _capture_native(
+        self,
+        bounds: DisplayBounds,
+        *,
+        max_width: int,
+        quality: int,
+    ) -> ScreenFrame | None:
+        """Fast in-memory screen capture via Quartz + ImageIO hardware JPEG (~50 ms vs ~200 ms CLI).
+
+        Respects `NSWindowSharingNone` (Seadive's own hidden bar and pointer stay excluded) and is
+        inherently cursor-free, eliminating the redundant comparison capture at startup.
+        """
+        if sys.platform != "darwin" or self._run is not subprocess.run or self._custom_quartz:
+            return None
+        if not _may_record_screen():
+            return None
+        try:
+            import Foundation  # type: ignore[import-not-found]
+
+            q = self._q()
+            rect = q.CGRectMake(bounds.origin_x, bounds.origin_y, bounds.width, bounds.height)
+            # Use 1x logical pixels when they already exceed max_width (skips capturing 4x Retina pixels).
+            img_opts = (
+                q.kCGWindowImageNominalResolution
+                if 0 < max_width <= bounds.width
+                else q.kCGWindowImageDefault
+            )
+            cg_img = q.CGWindowListCreateImage(
+                rect,
+                q.kCGWindowListOptionOnScreenOnly,
+                q.kCGNullWindowID,
+                img_opts,
+            )
+            if cg_img is None:
+                return None
+            src_w = int(q.CGImageGetWidth(cg_img))
+            src_h = int(q.CGImageGetHeight(cg_img))
+            if src_w <= 0 or src_h <= 0:
+                return None
+            # ImageIO's quality scale runs higher than libjpeg's (~0.66 matches Pillow q=80, ~20% smaller uploads).
+            io_quality = max(0.1, min(1.0, (quality / 100.0) * 0.82))
+            opts: dict[Any, Any] = {q.kCGImageDestinationLossyCompressionQuality: io_quality}
+            cap_w, cap_h = src_w, src_h
+            if max_width > 0 and src_w > max_width:
+                scale = max_width / float(src_w)
+                cap_w = max_width
+                cap_h = max(1, int(round(src_h * scale)))
+                # kCGImageDestinationImageMaxPixelSize bounds max(width, height).
+                opts[q.kCGImageDestinationImageMaxPixelSize] = max(cap_w, cap_h)
+            data = Foundation.NSMutableData.data()
+            dest = q.CGImageDestinationCreateWithData(data, "public.jpeg", 1, None)
+            if dest is None:
+                return None
+            q.CGImageDestinationAddImage(dest, cg_img, opts)
+            if not q.CGImageDestinationFinalize(dest):
+                return None
+            self._last_capture_cursor_free = True
+            return ScreenFrame(
+                image_bytes=bytes(data),
+                mime_type="image/jpeg",
+                capture_width=cap_w,
+                capture_height=cap_h,
+                native_width=int(round(bounds.width)),
+                native_height=int(round(bounds.height)),
+                timestamp_ms=int(time.time() * 1000),
+            )
+        except Exception:
+            return None
+
     def _capture_screen(
         self,
         *,
@@ -1065,6 +1160,10 @@ class MacOSLocalDriver:
         include_cursor: bool,
     ) -> ScreenFrame:
         bounds = self.get_display_bounds()
+        native = self._capture_native(bounds, max_width=max_width, quality=quality)
+        if native is not None:
+            return native
+        self._last_capture_cursor_free = not include_cursor
         with tempfile.TemporaryDirectory(prefix="hai_cap_") as tmpdir:
             out_path = os.path.join(tmpdir, "screen.jpg")
             cmd = build_screencapture_command(
@@ -1101,7 +1200,8 @@ class MacOSLocalDriver:
     ) -> ScreenFrame | None:
         """Capture a cursor-free screenshot (omitting `-C`) for stuck-loop diffing (Fix E)."""
         if (
-            not self.include_cursor
+            self._last_capture_cursor_free
+            or not self.include_cursor
             or type(self).screenshot is not MacOSLocalDriver.screenshot
             or "screenshot" in self.__dict__
         ):
@@ -1122,23 +1222,24 @@ class MacOSLocalDriver:
         """Where the mouse turns on its way to a menu item: straight down from the menu bar, sideways to a submenu."""
         try:
             ax, _ = self._load_ax()
-            roles = []
-            for x, y in (start, pt):
-                err, element = ax.AXUIElementCopyElementAtPosition(ax.AXUIElementCreateSystemWide(), float(x), float(y), None)
-                err, role = ax.AXUIElementCopyAttributeValue(element, "AXRole", None) if err == 0 else (err, None)
-                roles.append(role if err == 0 else None)
+            sys_wide = ax.AXUIElementCreateSystemWide()
+            err, element = ax.AXUIElementCopyElementAtPosition(sys_wide, float(pt[0]), float(pt[1]), None)
+            err, end_role = ax.AXUIElementCopyAttributeValue(element, "AXRole", None) if err == 0 else (err, None)
+            if err != 0 or end_role != "AXMenuItem":
+                return None
+            err, element = ax.AXUIElementCopyElementAtPosition(sys_wide, float(start[0]), float(start[1]), None)
+            err, start_role = ax.AXUIElementCopyAttributeValue(element, "AXRole", None) if err == 0 else (err, None)
+            start_role = start_role if err == 0 else None
         except Exception:
             return None
-        if roles[1] != "AXMenuItem":
-            return None
-        return (pt[0], start[1]) if roles[0] == "AXMenuItem" else (start[0], pt[1])
+        return (pt[0], start[1]) if start_role == "AXMenuItem" else (start[0], pt[1])
 
     def glide_to(self, x_norm: float, y_norm: float) -> None:
-        """Move the mouse to a point the way a hand does, so the user can follow it. Takes about 0.25 s."""
+        """Move the mouse to a point the way a hand does, so the user can follow it."""
         q = self._q()
         pt = self._norm_to_point(x_norm, y_norm)
         start = self.get_cursor_position()
-        steps = GLIDE_STEPS if start is not None and math.dist(start, pt) > GLIDE_MIN_PX else 1
+        steps = self.glide_steps if start is not None and math.dist(start, pt) > GLIDE_MIN_PX else 1
         # A straight line to an item of an open menu can cross the next menu, which opens then.
         corner = self._menu_corner(start, pt) if start is not None and steps > 1 else None
         first = math.dist(start, corner) / ((math.dist(start, corner) + math.dist(corner, pt)) or 1) if corner else 0.0
@@ -1154,8 +1255,8 @@ class MacOSLocalDriver:
             else:
                 spot = _between(corner, pt, (eased - first) / ((1 - first) or 1))
             self._post(q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, spot, q.kCGMouseButtonLeft))
-            if step < steps:
-                self._sleep(GLIDE_STEP_SEC)
+            if step < steps and self.glide_step_sec > 0:
+                self._sleep(self.glide_step_sec)
 
     def get_screen_items(self) -> list[ScreenItem]:
         """Buttons, fields and texts of the window in front, plus the text that only a picture of it shows."""
@@ -1164,10 +1265,12 @@ class MacOSLocalDriver:
             return []
         try:
             bounds = self.get_display_bounds()
-            area = front_window_area(ax, bounds)
+            app, area = front_app_and_window_area(ax, bounds)
+            if app is None:
+                return []
             with ThreadPoolExecutor(1) as pool:  # Reading the picture and asking the app take about as long.
                 lines = pool.submit(self._read_text, area, bounds) if area is not None else None
-                items = read_front_items(ax, bounds)
+                items = read_front_items(ax, bounds, app=app)
                 if items and all(item.kind == "menu item" for item in items):
                     return items  # An open menu covers the window.
                 return name_empty_cells(add_visible_text(items, lines.result()) if lines is not None else items)
@@ -1191,13 +1294,28 @@ class MacOSLocalDriver:
 
     def _read_text(self, area: tuple[float, float, float, float], bounds: DisplayBounds) -> list[ScreenItem]:
         left, top, width, height = area
-        with tempfile.TemporaryDirectory(prefix="hai_txt_") as folder:
-            path = Path(folder) / "window.jpg"
-            region = ",".join(str(int(value)) for value in area)
-            command = ["/usr/sbin/screencapture", "-x", "-R", region, "-t", "jpg", str(path)]
-            if self._run(command, capture_output=True, timeout=5, check=False).returncode != 0 or not path.exists():
-                return []
-            lines = read_lines(path.read_bytes())
+        lines = None
+        if sys.platform == "darwin" and self._run is subprocess.run and not self._custom_quartz and _may_record_screen():
+            try:
+                q = self._q()
+                cg_img = q.CGWindowListCreateImage(
+                    q.CGRectMake(left, top, width, height),
+                    q.kCGWindowListOptionOnScreenOnly,
+                    q.kCGNullWindowID,
+                    q.kCGWindowImageNominalResolution,
+                )
+                if cg_img is not None:
+                    lines = read_lines_from_cgimage(cg_img)
+            except Exception:
+                lines = None
+        if lines is None:
+            with tempfile.TemporaryDirectory(prefix="hai_txt_") as folder:
+                path = Path(folder) / "window.jpg"
+                region = ",".join(str(int(value)) for value in area)
+                command = ["/usr/sbin/screencapture", "-x", "-R", region, "-t", "jpg", str(path)]
+                if self._run(command, capture_output=True, timeout=5, check=False).returncode != 0 or not path.exists():
+                    return []
+                lines = read_lines(path.read_bytes())
         return [
             ScreenItem(
                 "text",
@@ -1211,7 +1329,13 @@ class MacOSLocalDriver:
 
     @staticmethod
     def prepare_reading() -> None:
-        """Load the text recognition, which takes a few seconds the first time, before it is needed."""
+        """Load the text recognition and window-server connection before they are needed."""
+        if sys.platform == "darwin":
+            try:
+                q = _import_quartz()
+                q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID)
+            except Exception:
+                pass
         picture = io.BytesIO()
         Image.new("RGB", (400, 100), "white").save(picture, "JPEG")
         read_lines(picture.getvalue())
@@ -1539,7 +1663,8 @@ class MacOSLocalDriver:
                 q.CGEventKeyboardSetUnicodeString(up, utf16_units, chunk)
                 self._post(down)
                 self._post(up)
-                self._sleep(0.01)
+                if self.type_delay_sec > 0:
+                    self._sleep(self.type_delay_sec)
             if idx < len(lines) - 1:
                 if before_chunk is not None:
                     before_chunk()

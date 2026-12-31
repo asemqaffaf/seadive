@@ -11,6 +11,7 @@ import signal
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -56,6 +57,46 @@ FOCUS_RETURN_TIMEOUT_SEC = 1.5
 _TYPES_INTO_CELL = re.compile(r"Type into ([A-Z]{1,2}\d+)\b")
 
 
+_GRAY_CACHE_MAX = 16
+_gray_full_cache: OrderedDict[int, tuple[bytes, Image.Image]] = OrderedDict()
+_gray_640_cache: OrderedDict[int, tuple[bytes, Image.Image]] = OrderedDict()
+_gray_cache_lock = threading.Lock()
+
+
+def _gray_full(frame: ScreenFrame) -> Image.Image:
+    raw = frame.image_bytes
+    key = id(raw)
+    with _gray_cache_lock:
+        hit = _gray_full_cache.get(key)
+        if hit is not None and hit[0] is raw:
+            _gray_full_cache.move_to_end(key)
+            return hit[1]
+    img = Image.open(io.BytesIO(raw)).convert("L")
+    with _gray_cache_lock:
+        _gray_full_cache[key] = (raw, img)
+        if len(_gray_full_cache) > _GRAY_CACHE_MAX:
+            _gray_full_cache.popitem(last=False)
+    return img
+
+
+def _gray_640(frame: ScreenFrame) -> Image.Image:
+    raw = frame.image_bytes
+    key = id(raw)
+    with _gray_cache_lock:
+        hit = _gray_640_cache.get(key)
+        if hit is not None and hit[0] is raw:
+            _gray_640_cache.move_to_end(key)
+            return hit[1]
+    with Image.open(io.BytesIO(raw)) as src:
+        src.draft("L", (640, 400))
+        img = src.convert("L").resize((640, 400), Image.Resampling.BILINEAR)
+    with _gray_cache_lock:
+        _gray_640_cache[key] = (raw, img)
+        if len(_gray_640_cache) > _GRAY_CACHE_MAX:
+            _gray_640_cache.popitem(last=False)
+    return img
+
+
 def screen_changed(before: ScreenFrame, after: ScreenFrame, *, min_width: int = 6) -> bool:
     """Whether anything visibly changed below the menu bar (its clock changes on its own).
 
@@ -64,9 +105,7 @@ def screen_changed(before: ScreenFrame, after: ScreenFrame, *, min_width: int = 
     if before.image_bytes == after.image_bytes:
         return False
     try:
-        images = [
-            Image.open(io.BytesIO(frame.image_bytes)).convert("L") for frame in (before, after)
-        ]
+        images = (_gray_full(before), _gray_full(after))
     except Exception:
         return True
     if images[0].size != images[1].size:
@@ -90,10 +129,7 @@ def page_changed(before: ScreenFrame, after: ScreenFrame) -> bool:
     if before.image_bytes == after.image_bytes:
         return False
     try:
-        images = [
-            Image.open(io.BytesIO(frame.image_bytes)).convert("L").resize((640, 400))
-            for frame in (before, after)
-        ]
+        images = (_gray_640(before), _gray_640(after))
     except Exception:
         return True
     diff = ImageChops.difference(images[0], images[1]).point(lambda value: 255 if value > 40 else 0)
@@ -104,7 +140,7 @@ def page_changed(before: ScreenFrame, after: ScreenFrame) -> bool:
 def looks_blank(frame: ScreenFrame) -> bool:
     """Whether the middle of the screen is one flat color, as while a web page is still loading."""
     try:
-        image = Image.open(io.BytesIO(frame.image_bytes)).convert("L")
+        image = _gray_640(frame)
     except Exception:
         return False
     width, height = image.size
@@ -116,7 +152,7 @@ def looks_blank(frame: ScreenFrame) -> bool:
 def shows_much(frame: ScreenFrame) -> bool:
     """Whether the middle of the screen is full of texts or pictures, and not of the pale boxes that stand for them."""
     try:
-        image = Image.open(io.BytesIO(frame.image_bytes)).convert("L").resize((640, 400))
+        image = _gray_640(frame)
     except Exception:
         return False
     edges = ImageChops.difference(image, ImageChops.offset(image, 1, 0)).point(lambda value: 255 if value > 40 else 0)
@@ -587,12 +623,12 @@ class AgentLoop:
     def _wait_until_opened(self, kind: str, name: str, before: tuple[int | None, str | None]) -> bool:
         """Wait up to about 6 seconds for an app or browser that was just opened, and return as soon as it shows."""
         self._give_focus_back()  # The user may have opened Seadive's bar over it.
-        for _ in range(20):
+        for _ in range(100):
             if self._is_opened(kind, name, before):
                 return True
             if self._is_cancelled():
                 break
-            self._sleep_cancellable(0.3)
+            self._sleep_cancellable(0.06)
         return self._is_opened(kind, name, before)
 
     def _wait_for_page(
@@ -603,38 +639,94 @@ class AgentLoop:
         if latest is None:
             latest = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
         while waited < seconds and not page_changed(before, latest) and not self._is_cancelled():
-            self._sleep_cancellable(0.3)
-            waited += 0.3
+            self._sleep_cancellable(0.15)
+            waited += 0.15
             latest = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
         return latest
 
     def _wait_until_loaded(self, before: ScreenFrame, title_before: str, seconds: float, check: Callable[[], None]) -> ScreenFrame | None:
         """Wait for a web page until it is there and stands still, but at most `seconds`. Returns the last screenshot."""
         deadline = time.monotonic() + seconds
-        latest, still = before, 0
-        for pause in (0.3, *[0.05] * 20):
+        latest, still, shot_taken = before, 0, False
+        for pause in (0.15, *[0.05] * 45):
             check()
-            self._sleep_cancellable(min(pause, seconds))
+            self._sleep_cancellable(min(pause, max(0.0, deadline - time.monotonic())))
             try:
-                newer = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
                 title = self.driver.get_window_title()  # type: ignore[attr-defined]  # A browser shows the title of the page there.
+                # Skip taking expensive screenshots while the browser still shows the old title, until deadline.
+                if title in (None, "", title_before) and time.monotonic() < deadline:
+                    continue
+                newer = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
+                shot_taken = True
             except Exception:
                 return None  # The caller takes the next one, and reports it if that fails too.
             # The old page often stays in view until the new one can be shown, and then come pale boxes.
             is_new = title not in (None, "", title_before) and page_changed(before, newer) and shows_much(newer)
             still = still + 1 if is_new and not page_changed(latest, newer) else 0
             latest = newer
-            if still == 2 or time.monotonic() >= deadline:
+            if still == 1 or time.monotonic() >= deadline:
                 break
+        if not shot_taken:
+            try:
+                latest = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
+            except Exception:
+                return None
         check()
         return latest
+
+    def _wait_until_browser_page(
+        self, before: ScreenFrame, seconds: float, check: Callable[[], None], front_before: tuple[int | None, str | None]
+    ) -> ScreenFrame | None:
+        """Wait for a newly-launched browser tab to come forward and render, without sleeping a blind 2 s."""
+        deadline = time.monotonic() + seconds
+        latest, still = before, 0
+        # 1. Wait until a browser is frontmost.
+        while not self._is_opened("open_website", "", front_before) and time.monotonic() < deadline:
+            check()
+            if self._is_cancelled():
+                return None
+            self._sleep_cancellable(min(0.06, max(0.0, deadline - time.monotonic())))
+        # 2. Wait for the page to render and settle.
+        for pause in (0.15, *[0.06] * 35):
+            if time.monotonic() >= deadline or self._is_cancelled():
+                break
+            check()
+            self._sleep_cancellable(min(pause, max(0.0, deadline - time.monotonic())))
+            try:
+                newer = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
+            except Exception:
+                return None
+            ready = page_changed(before, newer) and shows_much(newer) and not looks_blank(newer)
+            still = still + 1 if ready and not page_changed(latest, newer) else 0
+            latest = newer
+            if still == 1:
+                break
+        check()
+        return latest if latest is not before else None
+
+    def _wait_until_changed(self, before: ScreenFrame, seconds: float, check: Callable[[], None]) -> ScreenFrame | None:
+        """Wait up to `seconds` for a new document/window to appear, returning as soon as the screen changes."""
+        deadline = time.monotonic() + seconds
+        for pause in (0.12, *[0.08] * 20):
+            if time.monotonic() >= deadline or self._is_cancelled():
+                break
+            check()
+            self._sleep_cancellable(min(pause, max(0.0, deadline - time.monotonic())))
+            try:
+                newer = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
+            except Exception:
+                return None
+            if screen_changed(before, newer, min_width=6):
+                check()
+                return newer
+        return None
 
     def _wait_while_blank(self, latest: ScreenFrame) -> ScreenFrame:
         """A page that is still empty tells the model nothing, so give it a moment to load."""
         waited = 0.0
         while waited < BLANK_PAGE_WAIT_SEC and looks_blank(latest) and not self._is_cancelled():
-            self._sleep_cancellable(0.4)
-            waited += 0.4
+            self._sleep_cancellable(0.2)
+            waited += 0.2
             latest = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
         return latest
 
@@ -1418,7 +1510,8 @@ class AgentLoop:
                             if not is_dry_run and (action.kind in TARGET_PINNED_ACTION_KINDS or action.kind == "open"):
                                 self._give_focus_back()
                             glide = getattr(self.driver, "glide_to", None)
-                            if not is_dry_run and action.kind in ("click", "drag", "scroll") and callable(glide):
+                            skip_glide = action.kind == "scroll" and action.intent == "Look further down the page"
+                            if not is_dry_run and not skip_glide and action.kind in ("click", "drag", "scroll") and callable(glide):
                                 # Before the safety check, so nothing can change between it and the click.
                                 if action.x is not None and action.y is not None:
                                     glide(action.x, action.y)
@@ -1475,9 +1568,42 @@ class AgentLoop:
 
                                     focus_verifier = _takeover_aware_verifier
                                 page_frame: ScreenFrame | None = None
-                                if title_before_open and action.kind == "wait" and action.raw_name == "open_website":
-                                    page_frame = self._wait_until_loaded(latest_frame, title_before_open, min(action.seconds, max_wait), focus_verifier)
-                                    max_wait = max_wait if page_frame is None else 0.0
+                                if action.kind == "wait" and action.raw_name == "open_website":
+                                    if title_before_open:
+                                        page_frame = self._wait_until_loaded(
+                                            latest_frame, title_before_open, min(action.seconds, max_wait), focus_verifier
+                                        )
+                                        max_wait = max_wait if page_frame is None else 0.0
+                                    elif action.intent.startswith(SHORTHAND_WAIT_PREFIX):
+                                        page_frame = self._wait_until_browser_page(
+                                            latest_frame, min(action.seconds, max_wait), focus_verifier, front_before_open
+                                        )
+                                        if page_frame is not None:
+                                            max_wait = 0.0
+                                elif (
+                                    action.kind == "wait"
+                                    and action.raw_name == "open_app"
+                                    and action.intent.startswith(SHORTHAND_WAIT_PREFIX)
+                                ):
+                                    # Proceed as soon as the app comes to the front instead of sleeping blindly.
+                                    app_name = action.intent.removeprefix(SHORTHAND_WAIT_PREFIX)
+                                    wait_limit = min(action.seconds, max_wait)
+                                    waited = 0.0
+                                    while waited < wait_limit and not self._is_opened("open_app", app_name, front_before_open):
+                                        focus_verifier()
+                                        if self._is_cancelled():
+                                            break
+                                        step = min(0.05, wait_limit - waited)
+                                        self._sleep_cancellable(step)
+                                        waited += step
+                                    focus_verifier()
+                                    max_wait = 0.0
+                                elif action.kind == "wait" and action.intent == "Wait for the new document":
+                                    page_frame = self._wait_until_changed(
+                                        latest_frame, min(action.seconds, max_wait), focus_verifier
+                                    )
+                                    if page_frame is not None:
+                                        max_wait = 0.0
                                 maybe_frame = dispatch_action(
                                     self.driver,
                                     action,
@@ -1539,7 +1665,7 @@ class AgentLoop:
                         opens_midway = action.raw_name in SHORTHAND_ACTIONS and act_idx + 1 < len(result.actions) and action.kind != "wait"
                         if opens_midway:
                             needs_fresh_frame = True  # In case the rest is not done.
-                            self._sleep_cancellable(self.settle_delay_sec)
+                            self._sleep_cancellable(min(0.02, self.settle_delay_sec))
                         elif action.kind != "screenshot":
                             try:
                                 if action.kind != "wait" and self.settle_delay_sec > 0:
@@ -1770,6 +1896,10 @@ class AgentLoop:
         finally:
             if not (cleanup_done_ref and cleanup_done_ref[0].is_set()):
                 _release_ignoring_signals(self.driver, self.safety_gate)
+            flush = getattr(self.safety_gate, "flush_audit", None)
+            if callable(flush):
+                with contextlib.suppress(Exception):
+                    flush()
 
         summary = AgentRunSummary(
             goal=goal,

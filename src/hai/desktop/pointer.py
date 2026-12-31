@@ -74,15 +74,17 @@ class PointerOverlay:
     def show(self, text: str, points: Sequence[Point] = ()) -> None:
         """Show `text`, moving to the last of `points` (global, top-left origin) if there are any.
 
-        Returns once the label is out of the way, so Seadive can act on `points` right after.
+        Returns once the label is out of the way when `points` are given, so Seadive can act there right after.
+        Status-only updates (no points) are dispatched asynchronously so they never stall the worker.
         """
-        self._on_main(lambda: self._show(text, list(points)))
+        pts = list(points)
+        self._on_main(lambda: self._show(text, pts), wait=bool(pts))
 
     def hide(self) -> None:
-        self._on_main(self._hide)
+        self._on_main(self._hide, wait=False)
 
     @staticmethod
-    def _on_main(fn: Callable[[], None]) -> None:
+    def _on_main(fn: Callable[[], None], *, wait: bool = True) -> None:
         if sys.platform != "darwin":
             return
         try:
@@ -90,7 +92,7 @@ class PointerOverlay:
             from PyObjCTools import AppHelper  # type: ignore[import-not-found]
         except ImportError:
             return
-        done = threading.Event()
+        done = threading.Event() if wait else None
 
         def _run() -> None:
             try:
@@ -98,13 +100,15 @@ class PointerOverlay:
             except Exception as exc:
                 print(f"[Seadive] pointer overlay: {exc}", file=sys.stderr)
             finally:
-                done.set()
+                if done is not None:
+                    done.set()
 
         if Foundation.NSThread.isMainThread():
             _run()
         else:
             AppHelper.callAfter(_run)
-            done.wait(0.5)
+            if done is not None:
+                done.wait(0.5)
 
     # Everything below runs on the main thread.
 

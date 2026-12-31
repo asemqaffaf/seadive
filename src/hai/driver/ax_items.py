@@ -332,12 +332,13 @@ def read_items(ax: Any, app: Any, bounds: Any, *, limit_sec: float = SCAN_LIMIT_
     menus: list[ScreenItem] = []
     bar = reader.one(app, "AXMenuBar")
     for menu in (reader.one(bar, "AXChildren") or [])[1:] if bar is not None else []:  # The first is the Apple menu.
-        if reader.one(menu, "AXSelected") is True:
-            opened = [item for child in reader.one(menu, "AXChildren") or [] for item in reader.walk(child, screen)]
+        menu_vals = reader.many(menu)
+        if menu_vals.get("AXSelected") is True:
+            opened = [item for child in (menu_vals.get("AXChildren") or []) for item in reader.walk(child, screen)]
             if opened:
                 return opened  # Only this menu can be used while it is open.
-        rect = reader.rect(reader.many(menu))
-        title = _clean(reader.one(menu, "AXTitle"))
+        rect = reader.rect(menu_vals)
+        title = _clean(menu_vals.get("AXTitle"))
         if rect and title:
             menus.append(ScreenItem("menu", title, *reader.middle(rect)))
     window = reader.one(app, "AXFocusedWindow") or next(iter(reader.one(app, "AXWindows") or []), None)
@@ -347,16 +348,22 @@ def read_items(ax: Any, app: Any, bounds: Any, *, limit_sec: float = SCAN_LIMIT_
     return menus + reader.walk(window, area or screen)
 
 
-def front_window_area(ax: Any, bounds: Any) -> tuple[float, float, float, float] | None:
-    """Left, top, width and height of the window in front, cut off at the edges of the screen."""
+def front_app_and_window_area(ax: Any, bounds: Any) -> tuple[Any | None, tuple[float, float, float, float] | None]:
+    """Return (focused_app_element, clipped_window_area) in a single Accessibility roundtrip."""
     app, _ = focused_app(ax)
     if app is None or ax.AXUIElementGetPid(app, None)[1] == os.getpid():
-        return None
+        return None, None
     ax.AXUIElementSetMessagingTimeout(app, 0.3)
     reader = _Reader(ax, bounds, time.monotonic() + 0.5)
     window = reader.one(app, "AXFocusedWindow")
     rect = reader.rect(reader.many(window)) if window is not None else None
-    return _overlap(rect, (bounds.origin_x, bounds.origin_y, bounds.width, bounds.height)) if rect else None
+    area = _overlap(rect, (bounds.origin_x, bounds.origin_y, bounds.width, bounds.height)) if rect else None
+    return app, area
+
+
+def front_window_area(ax: Any, bounds: Any) -> tuple[float, float, float, float] | None:
+    """Left, top, width and height of the window in front, cut off at the edges of the screen."""
+    return front_app_and_window_area(ax, bounds)[1]
 
 
 def _holds_more(reader: _Reader, values: dict[str, Any], rect: tuple[float, float, float, float]) -> bool:
@@ -431,14 +438,24 @@ def selected_cells(ax: Any, bounds: Any) -> dict[str, str]:
     return {name: text for name, _, text in cells if re.fullmatch(r"[A-Z]{1,2}\d+", name)}
 
 
-def read_front_items(ax: Any, bounds: Any) -> list[ScreenItem]:
-    app, _ = focused_app(ax)
-    if app is None or ax.AXUIElementGetPid(app, None)[1] == os.getpid():
-        return []
+_manual_ax_pids: set[int] = set()
+
+
+def read_front_items(ax: Any, bounds: Any, *, app: Any = None) -> list[ScreenItem]:
+    if app is None:
+        app, _ = focused_app(ax)
+        if app is None or ax.AXUIElementGetPid(app, None)[1] == os.getpid():
+            return []
     items = read_items(ax, app, bounds)
     if sum(item.kind != "menu" for item in items) < FEW_ITEMS:
+        pid = ax.AXUIElementGetPid(app, None)[1]
         # Electron apps report their page only after an assistive app asks for it.
-        if ax.AXUIElementSetAttributeValue(app, "AXManualAccessibility", True) == 0:
-            time.sleep(0.6)
-            items = read_items(ax, app, bounds)
+        # Set AXManualAccessibility at most once per PID so apps with few items do not sleep on every step.
+        if pid not in _manual_ax_pids and ax.AXUIElementSetAttributeValue(app, "AXManualAccessibility", True) == 0:
+            _manual_ax_pids.add(pid)
+            for _ in range(5):
+                time.sleep(0.09)
+                items = read_items(ax, app, bounds)
+                if sum(item.kind != "menu" for item in items) >= FEW_ITEMS:
+                    break
     return items

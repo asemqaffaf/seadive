@@ -386,7 +386,7 @@ def test_gemini_is_asked_in_another_way_if_it_refuses_one(
         time.sleep(0.1)
     assert [(request["reasoning_effort"], "response_format" in request) for request in service.requests] == [*ways, ways[-1]]
     assert {request["model"] for request in service.requests} == {LITE}
-    assert service.connections <= 3  # They stay open after an error: the first one and the two for the next question.
+    assert service.connections <= GeminiProvider.connections + 1  # They stay open after an error.
 
 
 def test_a_schema_that_gemini_refuses_does_not_spoil_the_others(service: Service) -> None:
@@ -500,13 +500,13 @@ def test_a_text_is_written_only_once(name: str, service: Service) -> None:
 NOTES = [PastRequest("open notes", "open notes", "Notes", "done")]
 
 
-@pytest.mark.parametrize(("name", "questions"), [("chatgpt", ["request", "plan", "text"]), ("gemini", ["request_and_plan", "text"])])
-def test_gemini_plans_while_it_finds_out_what_a_message_is_about(name: str, questions: list[str], service: Service) -> None:
+@pytest.mark.parametrize("name", ["chatgpt", "gemini"])
+def test_gemini_plans_while_it_finds_out_what_a_message_is_about(name: str, service: Service) -> None:
     about = {"kind": "new", "earlier": 1, "request": "x"}
     text = {"title": "", "text": "Rain falls on the hills."}
     replies = {"request": about, "plan": {"steps": RAIN}, "request_and_plan": {**about, "steps": RAIN}, "text": text}
     driver, asked, _ = do_task(name, service, "open textedit and write a text about rain", NOTES, **replies)
-    assert [about for about, _ in asked] == questions
+    assert [about for about, _ in asked] == ["request_and_plan", "text"]
     assert "Rain falls on the hills." in str(driver.events)
 
 
@@ -528,15 +528,15 @@ def test_steps_count_only_for_the_request_they_were_made_for(message: str, meant
     assert [about for about, _ in asked] == questions
 
 
-@pytest.mark.parametrize(("name", "pictures"), [("chatgpt", [1, 1]), ("gemini", [2])])
-def test_gemini_compares_what_is_on_a_page_with_one_question(name: str, pictures: list[int], service: Service) -> None:
+@pytest.mark.parametrize("name", ["chatgpt", "gemini"])
+def test_gemini_compares_what_is_on_a_page_with_one_question(name: str, service: Service) -> None:
     steps = [{"kind": "open_website", "site": "amazon.com", "search": "lamp"}, {"kind": "answer"}]
     answer = {"visible": True, "seen": "A 10, B 12", "answer": "Lamp A is the cheapest."}
     goal = "go to amazon.com, search for lamps and tell me which one is the cheapest"
     driver, _, said = do_task(name, service, goal, [], front="Safari", plan={"steps": steps}, answer=answer)
     questions = [r["messages"][1]["content"] for r in service.requests if r["response_format"]["json_schema"]["name"] == "answer"]
-    assert [sum(part["type"] == "image_url" for part in question) for question in questions] == pictures
-    assert ("from top to bottom" in questions[0][0]["text"]) is (name == "gemini")
+    assert [sum(part["type"] == "image_url" for part in question) for question in questions] == [2]
+    assert "from top to bottom" in questions[0][0]["text"]
     assert [kind for kind, _ in driver.events].count("scroll") == 1 and said == "Lamp A is the cheapest."
 
 
@@ -568,8 +568,13 @@ def test_a_question_about_the_screen_does_not_wait_for_a_plan(
 ) -> None:
     both = {"kind": "new", "earlier": 1, "request": goal, "steps": [{"kind": "answer"}]}
     driver, asked, said = do_task("gemini", service, goal, past, front=front, request_and_plan=both, plan=both, answer=ANSWERED)
-    assert said == "It costs EUR 88." and sorted(about for about, _ in asked)[0] == "answer" and len(asked) == 2
-    assert (abs(asked[1][1] - asked[0][1]) < 0.2) is looks_at_once
+    assert said == "It costs EUR 88." and sorted(about for about, _ in asked)[0] == "answer"
+    if not past and looks_at_once:
+        # Pure on-screen questions without follow-up need no planning call at all.
+        assert [about for about, _ in asked] == ["answer"]
+    else:
+        assert len(asked) == 2
+        assert (abs(asked[1][1] - asked[0][1]) < 0.2) is looks_at_once
     question = next(r for r in service.requests if r["response_format"]["json_schema"]["name"] == "answer")
     assert ("find a cheap flight to Rome" in json.dumps(question)) is (looks_at_once and bool(past))
 
@@ -604,7 +609,7 @@ def test_the_plan_is_made_again_if_the_user_adds_something_at_once(service: Serv
     assert "in Spanish" in service.requests[1]["messages"][1]["content"] and str(driver.events).count("Rain falls") == 1
 
 
-@pytest.mark.parametrize(("name", "connections"), [("chatgpt", 1), ("gemini", 2)])
+@pytest.mark.parametrize(("name", "connections"), [("chatgpt", 2), ("gemini", 4)])
 def test_the_connections_serve_all_requests(name: str, connections: int, service: Service) -> None:
     service.replies = [REPLY[name]('{"items": ["a"]}')]
     make(name, service).get_ready()  # Connects before there is anything to ask.
@@ -620,9 +625,12 @@ def test_the_connections_serve_all_requests(name: str, connections: int, service
 def test_the_connection_of_the_slower_gemini_model_is_replaced_before_the_next_question(service: Service) -> None:
     GeminiProvider.learn_models(["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
     service.reply_to = by_model(flash_lite_latest=(1.0, ITEMS), **{"3_1_flash_lite": (0.1, ITEMS)})
-    base.connect_early(service.url, 2)
+    base.connect_early(service.url, GeminiProvider.connections)
     assert ask(service)[0] == ["a"]
-    assert soon(lambda: service.connections == 3 and [len(kept) for kept in base._kept.values()] == [2])
+    assert soon(
+        lambda: service.connections == GeminiProvider.connections + 1
+        and [len(kept) for kept in base._kept.values()] == [GeminiProvider.connections]
+    )
 
 
 @pytest.mark.parametrize("name", ["chatgpt", "gemini"])
@@ -644,7 +652,7 @@ def test_an_old_connection_is_not_used_again(service: Service, monkeypatch: pyte
     assert [len(kept) for kept in base._kept.values()] == [1]  # The old one is closed and forgotten.
 
 
-@pytest.mark.parametrize(("provider", "connections"), [("lmstudio", 0), ("claude", 0), ("chatgpt", 1), ("gemini", 2)])
+@pytest.mark.parametrize(("provider", "connections"), [("lmstudio", 0), ("claude", 0), ("chatgpt", 2), ("gemini", 4)])
 def test_seadive_connects_when_the_user_begins_to_type(
     provider: str, connections: int, service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

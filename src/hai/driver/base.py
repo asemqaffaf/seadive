@@ -595,14 +595,14 @@ def encode_image_to_frame(
     quality: int = 80,
 ) -> ScreenFrame:
     """Downscale an image to max_width (preserving aspect ratio) and JPEG-encode it."""
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     if max_width > 0 and rgb.width > max_width:
         scale = max_width / float(rgb.width)
         new_height = max(1, int(round(rgb.height * scale)))
-        rgb = rgb.resize((max_width, new_height), Image.Resampling.LANCZOS)
+        rgb = rgb.resize((max_width, new_height), Image.Resampling.BICUBIC)
 
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    rgb.save(buf, format="JPEG", quality=quality)
     return ScreenFrame(
         image_bytes=buf.getvalue(),
         mime_type="image/jpeg",
