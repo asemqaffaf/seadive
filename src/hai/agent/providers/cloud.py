@@ -1,11 +1,15 @@
-"""Claude and ChatGPT. They plan, act and check like a local model; only the request itself is different."""
+"""Claude, ChatGPT and Gemini. They plan, act and check like a local model; only the request itself is different."""
 
 from __future__ import annotations
 
+import contextlib
 import io
+import itertools
 import json
 import math
+import queue
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -20,6 +24,8 @@ from hai.agent.providers.openai_compat import (
     _extract_json_object,
     _http_json,
     _reply_text,
+    _RequestDeadlineState,
+    connect_early,
     list_openai_compatible_models,
 )
 from hai.driver.base import ScreenFrame, escape_control_chars
@@ -28,7 +34,12 @@ DEFAULT_CLAUDE_MODEL = "claude-opus-5-6"
 DEFAULT_CHATGPT_MODEL = "gpt-6.2-sol"
 CLAUDE_URL = "https://api.anthropic.com"
 CHATGPT_URL = "https://api.openai.com/v1"
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"  # Only for the list of models.
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+# Google points these names at its newest models. The first is the one it makes for speed.
+GEMINI_MODELS = ("gemini-flash-lite-latest", "gemini-flash-latest")
+# How long one Gemini model may take before a second one is asked as well, by how much it thinks.
+PATIENCE_SEC = {"minimal": 3.0, "low": 10.0, "medium": 20.0, "high": 40.0, "xhigh": 90.0}
+BUSY_SEC = 60.0  # How long a model that was busy is not the first one to be asked.
 MAX_TOKENS = 16_000  # Includes what the model thinks.
 CLAUDE_MAX_EDGE, CLAUDE_MAX_IMAGE_TOKENS = 2576, 4784  # Claude makes larger pictures smaller.
 # These can hand a request that a safety check declined by mistake to another Claude model.
@@ -101,11 +112,41 @@ def seen_size(width: int, height: int, max_edge: int = CLAUDE_MAX_EDGE, max_toke
     return low, max(round(low / aspect), 1)
 
 
+def _strict(form: Mapping[str, Any]) -> dict[str, Any]:
+    spec = form["json_schema"]
+    return {**form, "json_schema": {**spec, "strict": True, "schema": portable_schema(spec["schema"])}}
+
+
+def _in_words(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The same request, with the form of the reply in the instructions, for a model that refuses it as a setting."""
+    schema = json.dumps(request["response_format"]["json_schema"]["schema"], separators=(",", ":"))
+    system, *others = request["messages"]
+    content = f"{system['content']}\n\nReply with nothing but one JSON object that fits this JSON schema:\n{schema}"
+    rest = {name: part for name, part in request.items() if name != "response_format"}
+    return {**rest, "messages": [{**system, "content": content}, *others]}
+
+
+def _refusal(exc: ProviderError) -> tuple[int, str]:
+    """The number and the text of an error that the service sent; 0 if it sent none."""
+    match = re.search(r"HTTP (\d{3}): (.*)", str(exc), re.S)
+    return (int(match[1]), match[2]) if match else (0, "")
+
+
+def _about_the_key(body: str) -> bool:
+    return bool(re.search(r"api.?key", body, re.I))  # Google answers 400 to a wrong key.
+
+
+def _said(body: str) -> str:
+    message = re.search(r'"message":\s*"((?:[^"\\]|\\.)*)', body)
+    return message[1] if message else body
+
+
 class CloudProvider(OpenAICompatibleProvider):
-    """What Claude and ChatGPT have in common: a key, a default model, an effort and positions in pixels."""
+    """What the services have in common: a key, a default model and an effort."""
 
     service = ""
     default_model = ""
+    in_pixels = True  # Whether the model gives positions in pixels of the screenshot, and not from 0 to 1000.
 
     def __init__(self, *, model: str | None = None, effort: str = "low", api_key: str | None = None, base_url: str, **options: Any) -> None:
         # "" and not None: a key that is missing must never be replaced by the one for a local server.
@@ -117,6 +158,8 @@ class CloudProvider(OpenAICompatibleProvider):
         return width, height
 
     def _build_messages(self, *, latest_frame: ScreenFrame, **parts: Any) -> list[dict[str, Any]]:
+        if not self.in_pixels:
+            return super()._build_messages(latest_frame=latest_frame, **parts)
         with Image.open(io.BytesIO(latest_frame.image_bytes)) as image:
             self._seen = self._seen_size(*image.size)
         width, height = self._seen
@@ -126,6 +169,8 @@ class CloudProvider(OpenAICompatibleProvider):
         return messages
 
     def _parse_response(self, resp: Mapping[str, Any]) -> AgentTurnResult:
+        if not self.in_pixels:
+            return super()._parse_response(resp)
         reply = _extract_json_object(_reply_text(resp))
         actions = reply.get("actions")
         for action in actions if isinstance(actions, list) else ():
@@ -153,23 +198,36 @@ class CloudProvider(OpenAICompatibleProvider):
             return ProviderError(f"{self.service} has a problem right now. Try again in a moment.")
         return ProviderError(f"{self.service} refused the request: {message}")
 
+    def get_ready(self) -> None:
+        """Connect before the first request is known, which saves the time for that."""
+        if self.keep_open and self.api_key:
+            connect_early(self.base_url)
+
     def _need_key(self) -> None:
         if not self.api_key:
             raise ProviderError(f"Enter your {self.service} key in the settings.")
 
+    def _read(self, reply: Mapping[str, Any]) -> dict[str, Any]:
+        """The text of a reply in OpenAI's format."""
+        first = (reply.get("choices") or [{}])[0]
+        message = first.get("message") or {}
+        finish = str(first.get("finish_reason") or "")
+        if message.get("refusal") or finish.startswith("content_filter"):
+            raise ProviderError(f"{self.service} declined this request.")
+        return self._as_chat_reply(str(message.get("content") or ""), finish == "length")
+
     @staticmethod
     def _as_chat_reply(text: str, cut_off: bool) -> dict[str, Any]:
         if not cut_off:
-            try:
-                text = json.dumps(without_nulls(json.loads(text)))
-            except ValueError:
-                pass  # The caller rejects it.
+            with contextlib.suppress(ModelFormatError):  # The caller rejects it.
+                text = json.dumps(without_nulls(_extract_json_object(text)))
         return {"choices": [{"message": {"content": text}, "finish_reason": "length" if cut_off else "stop"}]}
 
 
 class ChatGPTProvider(CloudProvider):
     service = "ChatGPT"
     default_model = DEFAULT_CHATGPT_MODEL
+    keep_open = True
 
     def __init__(self, *, base_url: str = CHATGPT_URL, **options: Any) -> None:
         super().__init__(base_url=base_url, **options)
@@ -189,8 +247,7 @@ class ChatGPTProvider(CloudProvider):
             "max_completion_tokens": MAX_TOKENS, "store": False,
         }  # fmt: skip
         if form := payload.get("response_format"):
-            spec = form["json_schema"]
-            request["response_format"] = {**form, "json_schema": {**spec, "strict": True, "schema": portable_schema(spec["schema"])}}
+            request["response_format"] = _strict(form)
         return request
 
     def _post_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -201,19 +258,143 @@ class ChatGPTProvider(CloudProvider):
                 resp = super()._post_chat(request)
                 break
             except ProviderError as exc:
-                match = re.search(r"HTTP (\d{3}): (.*)", str(exc), re.S)
-                if match is None or self._cancelled:
+                status, body = _refusal(exc)
+                if not status or self._cancelled:
                     raise
-                status, body = int(match[1]), match[2]
                 if attempt == 2 or "insufficient_quota" in body or (status != 429 and status < 500):
-                    said = re.search(r'"message":\s*"((?:[^"\\]|\\.)*)', body)
-                    raise self._problem(status, "quota" if "insufficient_quota" in body else said[1] if said else body) from None
+                    raise self._problem(status, "quota" if "insufficient_quota" in body else _said(body)) from None
                 time.sleep(1.0 + attempt)
-        first = (resp.get("choices") or [{}])[0]
-        message = first.get("message") or {}
-        if message.get("refusal") or first.get("finish_reason") == "content_filter":
-            raise ProviderError("ChatGPT declined this request.")
-        return self._as_chat_reply(str(message.get("content") or ""), first.get("finish_reason") == "length")
+        return self._read(resp)
+
+
+class GeminiProvider(CloudProvider):
+    """Gemini, without the long waits: if a model is busy or slow, the next one is asked too, and the first answer counts."""
+
+    service = "Gemini"
+    default_model = GEMINI_MODELS[0]
+    in_pixels = False
+    keep_open = asks_ahead = True
+    # Learned from Google's answers, and true for all tasks.
+    _busy_until: dict[str, float] = {}
+    _refused: set[tuple[str, str]] = set()  # An effort or a schema that a model does not accept.
+
+    def __init__(self, *, base_url: str = GEMINI_URL, effort: str = "minimal", **options: Any) -> None:
+        super().__init__(base_url=base_url, effort=effort, **options)
+        self._running: list[tuple[threading.Event, _RequestDeadlineState]] = []  # With the question each one is for.
+        self._thread = threading.local()
+
+    def _payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        request: dict[str, Any] = {"messages": payload["messages"], "max_tokens": MAX_TOKENS}
+        if form := payload.get("response_format"):
+            request["response_format"] = _strict(form)
+        return request
+
+    def _ways(self, model: str, schema: str) -> list[tuple[str, str]]:
+        """The efforts and schemas to ask a model with, best first. Without a schema, the form is asked for in words.
+
+        Some models cannot think as little or as much as others, and Google refuses schemas that it finds too complex,
+        without saying what the limit is.
+        """
+        nearest = {"minimal": "low", "xhigh": "high"}.get(self.effort, self.effort)
+        ways = itertools.product(dict.fromkeys((schema, "")), dict.fromkeys((self.effort, nearest)))
+        return [(effort, form) for form, effort in ways if not self._refused & {(model, effort), (model, form)}]
+
+    def _post_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        self._need_key()
+        question = threading.Event()  # Set as soon as there is an answer.
+        try:
+            return self._read(self._race(payload, question))
+        finally:
+            self._drop(question)
+
+    def _race(self, payload: Mapping[str, Any], question: threading.Event) -> dict[str, Any]:
+        request = self._payload(payload)
+        longer = max(0, payload.get("max_tokens", 0) - self.max_tokens) / 200  # A whole text takes its time.
+        deadline = time.monotonic() + min(self.timeout_sec, 10 * PATIENCE_SEC[self.effort] + longer)
+        models = list(dict.fromkeys([str(self.model), *GEMINI_MODELS]))
+        models.sort(key=lambda name: self._busy_until.get(name, 0.0) > time.monotonic())
+        to_ask, asked = models * 3, []
+        answers: queue.SimpleQueue[tuple[str, dict[str, Any] | ProviderError]] = queue.SimpleQueue()
+        problem = ProviderError("Gemini did not answer. Try again in a moment.")
+        while (to_ask or asked) and (left := deadline - time.monotonic()) > 0:
+            if to_ask:
+                asked.append(to_ask.pop(0))
+                threading.Thread(target=self._ask, args=(asked[-1], request, question, answers), name="hai-gemini", daemon=True).start()
+            patience = PATIENCE_SEC[self._ways(asked[-1], "")[0][0]] + longer
+            try:
+                model, answer = answers.get(timeout=min(left, patience) if to_ask else left)
+            except queue.Empty:
+                self._note_busy(asked[-1], "is slow")
+                continue
+            asked.remove(model)
+            if self._cancelled:
+                raise ProviderError("The request was stopped.")
+            if isinstance(answer, dict):
+                self._busy_until.pop(model, None)
+                return answer
+            status, body = _refusal(answer)
+            problem = self._problem(status, body) if status else ProviderError("Gemini cannot be reached. Check your internet connection.")
+            if status in (0, 408, 409, 429) or status >= 500 or (status == 404 and model in GEMINI_MODELS):
+                self._note_busy(model, f"is busy (error {status})" if status else "cannot be reached")
+                if to_ask and len(to_ask) % len(models) == 0 and not asked:
+                    time.sleep(1.0)  # All of them were busy just now.
+            else:
+                to_ask.clear()  # Asking again does not help.
+        raise problem
+
+    def _ask(self, model: str, request: dict[str, Any], question: threading.Event, answers: queue.SimpleQueue[Any]) -> None:
+        self._thread.question = question
+        schema = json.dumps(request["response_format"]) if "response_format" in request else ""
+        answer: Any = None
+        for effort, form in self._ways(model, schema):
+            in_words = schema and not form
+            asked = {**(_in_words(request) if in_words else request), "model": model, "reasoning_effort": effort}
+            try:
+                answer = super()._post_chat(asked)
+                self._refused.update({(model, self.effort), (model, schema)} - {(model, effort), (model, form)})
+                break
+            except Exception as exc:
+                answer = exc if isinstance(exc, ProviderError) else ProviderError(f"The request failed ({type(exc).__name__}).")
+                status, body = _refusal(answer)
+                if status != 400 or _about_the_key(body):
+                    break
+        answers.put((model, answer))
+
+    def _note_busy(self, model: str, why: str) -> None:
+        self._busy_until[model] = time.monotonic() + BUSY_SEC
+        print(f"[Seadive] {time.strftime('%H:%M:%S')} {model} {why}", file=sys.stderr, flush=True)
+
+    def _problem(self, status: int, message: str) -> ProviderError:
+        if status == 429 and "PerDay" in message:
+            return ProviderError("You have used up what Google allows you for today. Choose another model in the settings or try again tomorrow.")
+        message = _said(message)
+        if status == 400 and _about_the_key(message):
+            status = 401
+        if status == 429 and "credit" not in message.lower():
+            message = ""  # It mentions billing even if there were only too many requests in a minute.
+        return super()._problem(status, message)
+
+    def _track_request(self, request: _RequestDeadlineState) -> None:
+        question = self._thread.question
+        with self._request_lock:
+            self._running.append((question, request))
+            over = self._cancelled or question.is_set()
+        if over:
+            request.abort()
+
+    def _drop(self, question: threading.Event | None = None) -> None:
+        """End the requests that are still running for this question, or all of them."""
+        with self._request_lock:
+            if question:
+                question.set()
+            dropped = [request for asked, request in self._running if question in (None, asked)]
+            self._running = [(asked, request) for asked, request in self._running if question not in (None, asked)]
+        for request in dropped:
+            request.abort()
+
+    def cancel(self) -> None:
+        super().cancel()
+        self._drop()
 
 
 class ClaudeProvider(CloudProvider):
@@ -346,8 +527,9 @@ def list_cloud_models(provider: str, api_key: str | None, timeout_sec: float = 1
         try:
             names = list_openai_compatible_models(CHATGPT_URL, api_key=api_key, timeout_sec=timeout_sec, http_fn=_http_json)
         except ProviderError as exc:
-            if match := re.search(r"HTTP (\d{3}): (.*)", str(exc), re.S):
-                raise chatgpt._problem(int(match[1]), match[2]) from None
+            status, body = _refusal(exc)
+            if status:
+                raise chatgpt._problem(status, body) from None
             raise
         return sorted((name for name in names if _CHATGPT_MODEL.fullmatch(name)), reverse=True)
     if provider == "gemini":

@@ -21,9 +21,9 @@
   };
   const OUTCOME = { "dry-run": "Preview only", denied: "You said no", blocked: "Blocked", warning: "Problem" };
 
-  const CLOUD_LEVELS = (automatic) => [
+  const CLOUD_LEVELS = (automatic, low = "Fastest and cheapest") => [
     ["auto", "Automatic", automatic],
-    ["low", "Low", "Fastest and cheapest"],
+    ["low", "Low", low],
     ["medium", "Medium", "For most tasks"],
     ["high", "High", "For difficult tasks"],
     ["xhigh", "Extra high", "Slowest and most expensive"],
@@ -44,7 +44,7 @@
     ],
     claude: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
     chatgpt: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
-    gemini: CLOUD_LEVELS("Low, or medium if Speed is Careful"),
+    gemini: CLOUD_LEVELS("Fastest, or medium if Speed is Careful", "Thinks a little before each step"),
   };
 
   let mode = "confirm";

@@ -205,9 +205,10 @@ class DesktopConfig:
 
     def cloud_effort(self) -> str:
         """How much Claude, ChatGPT and Gemini think. They always do, so "off" is the least."""
+        least = "minimal" if self.provider == "gemini" else "low"
         if self.reasoning == "auto":
-            return "medium" if self.action_speed == "deliberate" else "low"
-        return "low" if self.reasoning == "off" else self.reasoning
+            return "medium" if self.action_speed == "deliberate" else least
+        return least if self.reasoning == "off" else self.reasoning
 
     def screenshot_width(self) -> int:
         """Gemini gets sharper screenshots, so that it can read small text. It takes the same time for either size."""

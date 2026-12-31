@@ -26,9 +26,7 @@ def test_instructions_are_saved_capped_and_kept_when_other_settings_change(tmp_p
 @pytest.mark.parametrize("provider", ["lmstudio", "gemini"])
 def test_instructions_reach_the_model(provider: str) -> None:
     cfg = DesktopConfig.from_dict({"provider": provider, "custom_instructions": "Use Safari."})
-    built = DesktopController._default_provider_factory(cfg, None)
-    prompt = built.system_instruction if provider == "gemini" else built.system_prompt
-    assert "Use Safari." in prompt
+    assert "Use Safari." in DesktopController._default_provider_factory(cfg, None).system_prompt
 
 
 def test_quit_button_closes_the_window(tmp_path: Path) -> None:

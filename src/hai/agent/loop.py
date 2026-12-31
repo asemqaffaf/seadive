@@ -1493,13 +1493,19 @@ class AgentLoop:
                                 in_front = target[1] if action.raw_name == "open_app" else "a browser"
                                 screenshot_error = f"{in_front} is not in front, so {target[1]} is not open"
 
-                        if action.kind != "screenshot":
+                        # Nothing looks at the screen between the steps that open something, only at the end of them.
+                        opens_midway = action.raw_name in SHORTHAND_ACTIONS and act_idx + 1 < len(result.actions) and action.kind != "wait"
+                        if opens_midway:
+                            needs_fresh_frame = True  # In case the rest is not done.
+                            self._sleep_cancellable(self.settle_delay_sec)
+                        elif action.kind != "screenshot":
                             try:
                                 if action.kind != "wait" and self.settle_delay_sec > 0:
                                     self._sleep_cancellable(self.settle_delay_sec)
                                 latest_frame = self.driver.screenshot(
                                     max_width=self.max_width, quality=self.jpeg_quality
                                 )
+                                needs_fresh_frame = False
                                 if opened_site:
                                     latest_frame = self._wait_while_blank(latest_frame)
                                 frame_after = latest_frame
@@ -1558,7 +1564,7 @@ class AgentLoop:
 
                         if screenshot_error != NO_FIELD_ERROR:
                             retype_guard.record(action)
-                            if frame_after is None or not screen_changed(frame_before, frame_after, min_width=1):
+                            if opens_midway or frame_after is None or not screen_changed(frame_before, frame_after, min_width=1):
                                 retype_guard.forget_shortcut()  # It did nothing, so it was not used up.
                         last_click = action if action.kind == "click" and screenshot_error is None else None
                         if action.kind != "wait":

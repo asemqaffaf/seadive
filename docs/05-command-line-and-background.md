@@ -62,10 +62,10 @@ uv run seadive install-app --base-url "http://<lm-studio-ip>:1234/v1"
 open ~/Applications/Seadive.app
 ```
 
-You can also use the CLI directly (core driver + SafetyGate + optional Gemini/MCP):
+You can also use the CLI directly (core driver + SafetyGate + optional MCP):
 
 ```bash
-uv sync --extra gemini --extra mcp
+uv sync --extra mcp
 ```
 
 Verify permissions and Retina display scaling on your MacBook:
@@ -86,7 +86,7 @@ uv run seadive models
 uv run seadive run "Open Spotlight and launch Calculator" --provider lmstudio --mode dry-run
 uv run seadive run "Open Spotlight and launch Calculator" --provider lmstudio --mode confirm
 
-# 4b. Or run against Gemini Computer Use (requires `uv sync --extra gemini`)
+# 4b. Or run against Gemini
 export GEMINI_API_KEY="your-api-key"
 uv run seadive run "Open Spotlight and launch Calculator" --provider gemini --mode confirm
 

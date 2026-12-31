@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.8
+
+- Gemini should be several times faster. It now works like Claude, ChatGPT and the local models: it plans the task once, opens apps and websites without asking, reads windows as text and can do several steps per reply. Before, every click and key was a request of its own with a large screenshot.
+- With Gemini, *Automatic* is now Google's fastest model, and it thinks as little as possible.
+- If a Gemini model is busy or slow, Seadive asks the next one too and takes the first answer. Before, it could wait for minutes without a word.
+- In *Auto* mode with Gemini, Google's own list of risky steps no longer counts. Seadive asks before it changes something, as with the other models.
+- Gemini and ChatGPT answer a little sooner: the connection stays open between the steps.
+- Every step is shorter with every model: screenshots take a third less time, and those that nothing looked at are gone.
+
 ## 0.3.7
 
 - Gemini answers faster: *Automatic* reasoning is low, as with Claude and ChatGPT, not Gemini's own default, which is high.

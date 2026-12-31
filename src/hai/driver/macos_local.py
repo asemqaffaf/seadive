@@ -222,7 +222,7 @@ def build_screencapture_command(
     cmd = ["/usr/sbin/screencapture", "-x"]
     if include_cursor:
         cmd.append("-C")
-    cmd.extend(["-D", str(display_index), "-t", "png", output_path])
+    cmd.extend(["-D", str(display_index), "-t", "jpg", output_path])  # A PNG takes 0.1 seconds longer.
     return cmd
 
 
@@ -324,7 +324,7 @@ def check_macos_environment(
     elif sc_exists and test_capture:
         try:
             with tempfile.TemporaryDirectory(prefix="hai_doc_") as tmpdir:
-                out_path = os.path.join(tmpdir, "check.png")
+                out_path = os.path.join(tmpdir, "check.jpg")
                 proc = subprocess.run(
                     build_screencapture_command(out_path, display_index=1, include_cursor=False),
                     capture_output=True,
@@ -1066,7 +1066,7 @@ class MacOSLocalDriver:
     ) -> ScreenFrame:
         bounds = self.get_display_bounds()
         with tempfile.TemporaryDirectory(prefix="hai_cap_") as tmpdir:
-            out_path = os.path.join(tmpdir, "screen.png")
+            out_path = os.path.join(tmpdir, "screen.jpg")
             cmd = build_screencapture_command(
                 out_path,
                 display_index=self.display_index,

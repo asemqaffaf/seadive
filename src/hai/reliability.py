@@ -77,7 +77,6 @@ def fits(steps: Sequence[dict[str, Any]], expected: Sequence[str]) -> bool:
 
 
 def check_plans(config: dict[str, Any], report: Callable[[Result], None]) -> list[Result]:
-    from hai.agent.loop import ProviderError
     from hai.agent.providers.openai_compat import OpenAICompatibleProvider
     from hai.desktop.config import DesktopConfig
     from hai.desktop.controller import DesktopController
@@ -85,8 +84,7 @@ def check_plans(config: dict[str, Any], report: Callable[[Result], None]) -> lis
     results = []
     for request, front, expected in PLANS:
         provider = DesktopController._default_provider_factory(DesktopConfig.from_dict(config), None)
-        if not isinstance(provider, OpenAICompatibleProvider):
-            raise ProviderError("Gemini makes no plans that can be checked. Use --provider.")
+        assert isinstance(provider, OpenAICompatibleProvider)
         provider.installed_apps_fn = lambda: list(APPS)
         provider.running_apps_fn = lambda: list(RUNNING)
         provider.front_app_fn = lambda front=front: front  # type: ignore[misc]

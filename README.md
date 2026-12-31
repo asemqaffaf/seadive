@@ -34,6 +34,8 @@ Press ⌘⇧Space to open the bar. Press Esc twice, or move the mouse, to stop S
 
 Choose it in the settings under *More → Runs on* and paste a key. *Get a key* opens the right page. The services charge for each request, and a Claude or ChatGPT plan does not include this. A local model is free and needs no key.
 
+If the Gemini model you chose is busy or slow, Seadive also asks Google's fastest ones and takes the first answer.
+
 ## Privacy
 
 - With LM Studio, your requests and screenshots stay on your Mac. With Claude, ChatGPT or Gemini, they go to Anthropic, OpenAI or Google.
@@ -53,7 +55,7 @@ uv run pytest -q
 ### Release
 
 1. Set the version in `src/hai/__init__.py` and `pyproject.toml`, run `uv lock`, and add it to `CHANGELOG.md`.
-2. `uv run seadive check --live` does fixed requests with the real model and real tasks on your Mac. All have to pass. `--provider claude` or `--provider chatgpt` checks those instead, which costs money.
+2. `uv run seadive check --live` does fixed requests with the real model and real tasks on your Mac. All have to pass. `--provider claude`, `--provider chatgpt` or `--provider gemini` checks those instead, which costs money.
 3. `packaging/build.sh` builds `dist/Seadive.app` and tests that nothing is missing in it.
 4. Push the tag `v<version>`, and add `dist/Seadive-<version>.zip` to its release on GitHub. Seadive looks there for new versions. The page in `site` goes online with every push to main, and has the version and the link to the zip in it.
 

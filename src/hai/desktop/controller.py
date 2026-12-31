@@ -25,8 +25,7 @@ from hai.agent.loop import (
 )
 from hai.agent.memory import REMEMBERED, PastRequest
 from hai.agent.shortcuts import SHORTHAND_WAIT_PREFIX, installed_apps, small_talk
-from hai.agent.providers.cloud import ChatGPTProvider, ClaudeProvider, list_cloud_models
-from hai.agent.providers.gemini import DEFAULT_GEMINI_COMPUTER_USE_MODEL, GeminiComputerUseProvider
+from hai.agent.providers.cloud import ChatGPTProvider, ClaudeProvider, CloudProvider, GeminiProvider, list_cloud_models
 from hai.agent.providers.openai_compat import (
     OpenAICompatibleProvider,
     list_openai_compatible_models,
@@ -497,19 +496,12 @@ class DesktopController:
                 thinking=cfg.local_thinking(),
                 custom_instructions=cfg.custom_instructions,
             )
-        if cfg.provider in ("claude", "chatgpt"):
-            return (ClaudeProvider if cfg.provider == "claude" else ChatGPTProvider)(
+        if cfg.provider in CLOUD_PROVIDERS:
+            return {"claude": ClaudeProvider, "chatgpt": ChatGPTProvider, "gemini": GeminiProvider}[cfg.provider](
                 model=cfg.model or None,
                 effort=cfg.cloud_effort(),
                 api_key=_cloud_key(cfg.provider),
                 timeout_sec=cfg.timeout_sec,
-                custom_instructions=cfg.custom_instructions,
-            )
-        if cfg.provider == "gemini":
-            return GeminiComputerUseProvider(
-                model=cfg.model or DEFAULT_GEMINI_COMPUTER_USE_MODEL,
-                thinking_level=cfg.cloud_effort(),  # Its own default is high: 10 seconds for each step.
-                api_key=_cloud_key("gemini"),
                 custom_instructions=cfg.custom_instructions,
             )
         raise ValueError(f"Unsupported provider: {cfg.provider!r}")
@@ -1207,6 +1199,8 @@ class DesktopController:
                     provider.make_room_fn = getattr(driver, "make_room", None)
                     provider.running_apps_fn = getattr(driver, "get_running_apps", None)
                     provider.past_requests = list(self._past_requests)
+                if isinstance(provider, CloudProvider):
+                    threading.Thread(target=provider.get_ready, daemon=True).start()
             except (ProviderError, ValueError, RuntimeError) as exc:
                 return {"ok": False, "error": escape_control_chars(str(exc))}
 

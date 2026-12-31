@@ -17,10 +17,13 @@ from hai.agent.loop import (
     SignalAbortError,
     install_signal_abort_handlers,
 )
-from hai.agent.providers.cloud import DEFAULT_CHATGPT_MODEL, DEFAULT_CLAUDE_MODEL, ChatGPTProvider, ClaudeProvider
-from hai.agent.providers.gemini import (
-    DEFAULT_GEMINI_COMPUTER_USE_MODEL,
-    GeminiComputerUseProvider,
+from hai.agent.providers.cloud import (
+    DEFAULT_CHATGPT_MODEL,
+    DEFAULT_CLAUDE_MODEL,
+    GEMINI_MODELS,
+    ChatGPTProvider,
+    ClaudeProvider,
+    GeminiProvider,
 )
 from hai.agent.providers.openai_compat import (
     DEFAULT_LMSTUDIO_BASE_URL,
@@ -80,7 +83,8 @@ def _make_provider(args: argparse.Namespace) -> AgentProvider:
     if provider_name == "chatgpt":
         return ChatGPTProvider(model=args.model, api_key=os.environ.get("OPENAI_API_KEY"), timeout_sec=args.timeout)
     if provider_name == "gemini":
-        return GeminiComputerUseProvider(model=args.model or DEFAULT_GEMINI_COMPUTER_USE_MODEL)
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        return GeminiProvider(model=args.model, api_key=api_key, timeout_sec=args.timeout)
     raise ValueError(f"Unknown provider: {provider_name!r}")
 
 
@@ -438,7 +442,7 @@ def build_parser(*, platform: str | None = None) -> argparse.ArgumentParser:
     p_run.add_argument(
         "--model",
         default=None,
-        help=f"Model ID (auto-detected when unambiguous for LM Studio; defaults to {DEFAULT_CLAUDE_MODEL}, {DEFAULT_CHATGPT_MODEL} or {DEFAULT_GEMINI_COMPUTER_USE_MODEL} for the cloud services).",
+        help=f"Model ID (auto-detected when unambiguous for LM Studio; defaults to {DEFAULT_CLAUDE_MODEL}, {DEFAULT_CHATGPT_MODEL} or {GEMINI_MODELS[0]} for the cloud services).",
     )
     p_run.add_argument("--timeout", type=float, default=120.0, help="HTTP timeout in seconds for LAN LLM calls.")
     p_run.add_argument("--max-steps", type=int, default=25)
@@ -497,9 +501,9 @@ def build_parser(*, platform: str | None = None) -> argparse.ArgumentParser:
     p_check.add_argument("--live", action="store_true", help="Also do real tasks on this Mac. Takes over mouse and keyboard.")
     p_check.add_argument(
         "--provider",
-        choices=("lmstudio", "claude", "chatgpt"),
+        choices=("lmstudio", "claude", "chatgpt", "gemini"),
         default=None,
-        help="As in the settings of the app if left out. Claude and ChatGPT cost money for each request.",
+        help="As in the settings of the app if left out. Claude, ChatGPT and Gemini cost money for each request.",
     )
     p_check.add_argument("--base-url", default=None)
     p_check.add_argument("--model", default=None)

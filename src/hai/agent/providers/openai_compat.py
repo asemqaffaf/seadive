@@ -8,6 +8,8 @@ network or model formatting failure aborts cleanly via `ProviderError`.
 from __future__ import annotations
 
 import base64
+import contextlib
+import functools
 import http.client
 import io
 import json
@@ -15,12 +17,14 @@ import math
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
 
@@ -602,6 +606,99 @@ def _read_bounded_response(
     return b"".join(chunks)
 
 
+# Connections that wait for the next request. To a service on the internet, a new one takes about as long as the answer
+# of a quick model.
+_Address = tuple[str, str, int]
+_kept: dict[_Address, list[tuple[float, http.client.HTTPConnection]]] = {}
+_kept_lock = threading.Lock()
+KEEP_CONNECTION_SEC = 30.0
+_MAX_CLOUD_ERROR_CHARS = 4000  # Google says only at the end which limit was reached.
+
+
+def _address(url: str) -> _Address:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80)
+
+
+@functools.lru_cache(maxsize=1)
+def _tls() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def _connect(address: _Address, state: _RequestDeadlineState) -> http.client.HTTPConnection:
+    scheme, host, port = address
+    sock = _connect_with_deadline(host, port, state)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # Else the end of a request waits for a sign of life.
+    if scheme == "https":
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, context=_tls())
+        sock = _tls().wrap_socket(sock, server_hostname=host)
+        state.register(sock)
+    else:
+        connection = http.client.HTTPConnection(host, port)
+    connection.sock, connection.auto_open = sock, 0
+    return connection
+
+
+def _keep(address: _Address, connection: http.client.HTTPConnection, state: _RequestDeadlineState) -> None:
+    state.unregister(connection.sock)
+    with _kept_lock:
+        _kept.setdefault(address, []).append((time.monotonic(), connection))
+
+
+def _take_kept(address: _Address) -> http.client.HTTPConnection | None:
+    with _kept_lock:
+        waiting = _kept.get(address, [])
+        while waiting:
+            since, connection = waiting.pop()
+            if time.monotonic() - since < KEEP_CONNECTION_SEC:
+                return connection
+            connection.close()
+    return None
+
+
+def connect_early(url: str, timeout_sec: float = 5.0) -> None:
+    """Open a connection for the first request before it is known. Nothing is sent, so it costs nothing."""
+    state, address = _RequestDeadlineState(timeout_sec), _address(url)
+    with contextlib.suppress(OSError):
+        _keep(address, _connect(address, state), state)
+    state.abort()  # Closes what is left of an attempt that failed.
+
+
+@contextlib.contextmanager
+def _open_and_keep(req: urllib.request.Request, state: _RequestDeadlineState) -> Iterator[http.client.HTTPResponse]:
+    """Like opening `req` with urllib, but the connection is used again for the next request."""
+    address = _address(req.full_url)
+    connection = _take_kept(address)
+    while True:
+        was_kept = connection is not None
+        try:
+            if connection is None:
+                connection = _connect(address, state)
+            else:
+                state.register(connection.sock)
+            connection.sock.settimeout(max(0.001, state.deadline - time.monotonic()))
+            connection.request(req.get_method(), req.selector, req.data, dict(req.header_items()))  # type: ignore[arg-type]
+            resp = connection.getresponse()
+            break
+        except (OSError, http.client.HTTPException) as exc:
+            if connection is not None:
+                connection.close()
+            if not was_kept or state.aborted.is_set():
+                raise urllib.error.URLError(exc) from exc
+            connection = None  # The service had closed it.
+    if 300 <= resp.status < 400:
+        raise ProviderError(f"LLM server attempted HTTP {resp.status} redirect, which is disabled for security")
+    error = resp.read(_MAX_ERROR_BODY_BYTES) if resp.status >= 400 else None
+    if error is None:
+        yield resp
+    complete = resp.isclosed() or resp.length == 0
+    resp.close()
+    if complete and not resp.will_close:
+        _keep(address, connection, state)
+    if error is not None:
+        raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(error))
+
+
 def _http_json(
     url: str,
     *,
@@ -611,6 +708,7 @@ def _http_json(
     timeout_sec: float = 120.0,
     max_response_bytes: int = MAX_RESPONSE_BYTES,
     on_start: Callable[[_RequestDeadlineState], None] | None = None,
+    keep_open: bool = False,
 ) -> dict[str, Any]:
     validated_key = _validate_api_key(api_key)
     safe_url = escape_control_chars(redact_url(url))
@@ -624,6 +722,8 @@ def _http_json(
         data = json.dumps(payload).encode("utf-8")
     if validated_key:
         headers["Authorization"] = f"Bearer {validated_key}"
+    if keep_open:
+        headers["User-Agent"] = "Seadive"
 
     state = _RequestDeadlineState(timeout_sec)
     if on_start is not None:
@@ -644,7 +744,7 @@ def _http_json(
 
     try:
         remaining = max(0.001, state.deadline - time.monotonic())
-        with opener.open(req, timeout=remaining) as resp:
+        with _open_and_keep(req, state) if keep_open else opener.open(req, timeout=remaining) as resp:
             raw_bytes = _read_bounded_response(
                 resp,
                 state=state,
@@ -665,7 +765,7 @@ def _http_json(
                 state=state,
                 max_bytes=_MAX_ERROR_BODY_BYTES,
             )
-            body = err_bytes.decode("utf-8", errors="replace")[:300]
+            body = err_bytes.decode("utf-8", errors="replace")[: _MAX_CLOUD_ERROR_CHARS if keep_open else 300]
         except ProviderError:
             if state.aborted.is_set():
                 raise ProviderError(
@@ -1499,6 +1599,9 @@ def _reply_text(resp: Mapping[str, Any]) -> str:
 class OpenAICompatibleProvider:
     """AgentProvider for LM Studio, Ollama, vLLM, and other OpenAI-compatible LAN vision servers."""
 
+    keep_open = False  # Whether the connection stays open for the next request.
+    asks_ahead = False  # Whether to ask two things at once. A model on this Mac would only get slower.
+
     def __init__(
         self,
         *,
@@ -1579,6 +1682,7 @@ class OpenAICompatibleProvider:
         self._about: tuple[str, PastRequest] | None = None  # The words of the user and the earlier task they are about.
         self._return_to: str | None = None  # The app of the earlier task, if the user is somewhere else now.
         self.request = ""  # The goal as a complete request, including what a follow-up refers to.
+        self._early: dict[tuple[str, str], Future[dict[str, Any]]] = {}  # Asked before the answer is needed.
         self._request_lock = threading.Lock()
         self._request: _RequestDeadlineState | None = None
         self._cancelled = False
@@ -1715,6 +1819,8 @@ class OpenAICompatibleProvider:
             return message  # "Open Safari" stands on its own.
         try:
             text = follow_up_message(self.past_requests, message)
+            if needs_plan(rest):  # Most requests stand on their own, and then this is the next question.
+                self._ask_early(*self._plan_question(message, self._apps(), self._front_app_name()))
             reply = self._ask_json(FOLLOW_UP_PROMPT, text, FOLLOW_UP_RESPONSE_FORMAT)
         except ModelFormatError:
             return message
@@ -1769,6 +1875,13 @@ class OpenAICompatibleProvider:
             system += f"\nInstructions from the user (always follow these):\n{self.custom_instructions}\n"
         return system
 
+    def _plan_question(self, goal: str, apps: Sequence[str], front: str | None) -> tuple[str, str, Mapping[str, Any]]:
+        lines = [f"App in front: {front or 'unknown'}"]
+        if named := apps_named_in(goal, apps):
+            lines.append(f"Installed apps named in the request: {', '.join(named)}")
+        lines.append(f"Request: {goal}")
+        return self._plan_prompt(apps), "\n".join(lines), PLAN_RESPONSE_FORMAT
+
     def _make_plan(self, goal: str) -> list[dict[str, str]]:
         """The steps of a goal: without the model for simple commands, else from one quick text-only call."""
         apps, front = self._apps(), self._return_to or self._front_app_name()
@@ -1794,13 +1907,8 @@ class OpenAICompatibleProvider:
         fallback = [*opening, {"kind": "on_screen", "task": rest or goal}]
         if self.reasoning_effort is None or not needs_plan(rest):
             return fallback
-        lines = [f"App in front: {front or 'unknown'}"]
-        if named := apps_named_in(goal, apps):
-            lines.append(f"Installed apps named in the request: {', '.join(named)}")
-        lines.append(f"Request: {goal}")
-        system = self._plan_prompt(apps)
         try:
-            reply = self._ask_json(system, "\n".join(lines), PLAN_RESPONSE_FORMAT)
+            reply = self._ask_json(*self._plan_question(goal, apps, front))
         except ModelFormatError:
             return fallback
         except ProviderError as exc:
@@ -1815,6 +1923,21 @@ class OpenAICompatibleProvider:
                 steps = steps[1:]
         return steps or fallback
 
+    def _ask_early(self, system: str, text: str, response_format: Mapping[str, Any], max_tokens: int = 0) -> None:
+        """Ask something that will probably be needed, while something else goes on. _ask_json picks up the answer."""
+        if not self.asks_ahead:
+            return
+        answer: Future[dict[str, Any]] = Future()
+        self._early[system, text] = answer
+
+        def _ask() -> None:
+            try:
+                answer.set_result(self._send_json(system, text, response_format, max_tokens=max_tokens))
+            except Exception as exc:
+                answer.set_exception(exc)
+
+        threading.Thread(target=_ask, name="hai-early", daemon=True).start()
+
     def _ask_json(
         self,
         system: str,
@@ -1825,6 +1948,18 @@ class OpenAICompatibleProvider:
         think: bool = False,
     ) -> dict[str, Any]:
         self._items_now = None  # The window can change while the model thinks.
+        early = self._early.pop((system, text), None) if frame is None else None
+        return early.result() if early else self._send_json(system, text, response_format, frame, max_tokens, think)
+
+    def _send_json(
+        self,
+        system: str,
+        text: str,
+        response_format: Mapping[str, Any],
+        frame: ScreenFrame | None = None,
+        max_tokens: int = 0,
+        think: bool = False,
+    ) -> dict[str, Any]:
         content: Any = text
         if frame is not None:
             image = base64.b64encode(frame.image_bytes).decode("ascii")
@@ -1996,15 +2131,22 @@ class OpenAICompatibleProvider:
         last = next((past for past in reversed(self.past_requests) if past.text), None)
         return last.text if last is not None and last.app == self._front_app_name() else ""
 
-    def _compose_table(self, what: str) -> str:
-        app = self._front_app_name() or ""
-        reply = self._ask_json(TABLE_PROMPT, f"Make {what}", table_format(what), max_tokens=4096)
-        if missing := lacks_cells(reply, entries_wanted(what)):
-            reply = self._ask_json(TABLE_PROMPT, f"Make {what}. {missing}", table_format(what), max_tokens=4096)
-        return table_text(reply, wants_table("", app), entries_wanted(what) or MAX_ROWS)[0]
+    def _write_early(self) -> None:
+        """Let the model write while the app and a new document open."""
+        app = self._front_app_name()
+        for step in self._plan or ():
+            if step["kind"] == OPEN_APP_KIND:
+                app = step["name"]
+            elif step["kind"] == "write":
+                self._ask_early(*self._writing_question(step["what"], self._writes_table(step["what"], app)))
+                return
 
-    def _compose(self, what: str) -> str:
-        """Make up the text the user asked for. Needs no screenshot, so it is quick and has the full attention."""
+    def _writes_table(self, what: str, app: str | None) -> bool:
+        return not self._old_text and wants_table(what, app)
+
+    def _writing_question(self, what: str, table: bool) -> tuple[str, str, Mapping[str, Any], int]:
+        if table:
+            return TABLE_PROMPT, f"Make {what}", table_format(what), 4096
         task, old = f"Write {what}", self._old_text
         if re.search(r"\bshort\b", what, re.I) and not re.search(r"\d", what):
             task += f". {length_wish(100)}"
@@ -2012,9 +2154,28 @@ class OpenAICompatibleProvider:
             wanted = words_wanted(self._change, old)
             length = f" {length_wish(wanted, old)}" if wanted else ""
             task = f"The text so far:\n{old}\n\nWrite this text again, with this change: {self._change}.{length}"
+        elif wants_list(what):
+            return LIST_WRITING_PROMPT, task, LIST_FORMAT, 1500
+        return WRITE_PROMPT, task, WRITE_RESPONSE_FORMAT, 4096
+
+    def _compose_table(self, what: str) -> str:
+        app = self._front_app_name() or ""
+        reply = self._ask_writing(what, table=True)
+        if missing := lacks_cells(reply, entries_wanted(what)):
+            reply = self._ask_json(TABLE_PROMPT, f"Make {what}. {missing}", table_format(what), max_tokens=4096)
+        return table_text(reply, wants_table("", app), entries_wanted(what) or MAX_ROWS)[0]
+
+    def _ask_writing(self, what: str, table: bool = False) -> dict[str, Any]:
+        prompt, task, form, max_tokens = self._writing_question(what, table)
+        return self._ask_json(prompt, task, form, max_tokens=max_tokens)
+
+    def _compose(self, what: str) -> str:
+        """Make up the text the user asked for. Needs no screenshot, so it is quick and has the full attention."""
+        old = self._old_text
+        reply = self._ask_writing(what)
         if not old and wants_list(what):
-            return list_text(self._ask_json(LIST_WRITING_PROMPT, task, LIST_FORMAT, max_tokens=1500))
-        reply = self._ask_json(WRITE_PROMPT, task, WRITE_RESPONSE_FORMAT, max_tokens=4096)
+            return list_text(reply)
+        wanted = words_wanted(self._change, old) if old else None
         if old and wanted and wanted < len(old.split()) * 0.8 < len(str(reply.get("text") or "").split()):
             # Small models sometimes only copy the text, or write more. Then the start of it has to do.
             sentences = max(2, round(wanted / 16))
@@ -2048,6 +2209,7 @@ class OpenAICompatibleProvider:
             self._plan, self._plan_goal = self._make_plan(self.request), goal
             if self._return_to and not str(self._plan[0]["kind"]).startswith("open_"):
                 self._plan.insert(0, {"kind": OPEN_APP_KIND, "name": self._return_to})
+            self._write_early()
         if self._plan is None or self._plan_goal != goal:
             self._plan = None  # The user changed the goal meanwhile.
             return None
@@ -2119,7 +2281,7 @@ class OpenAICompatibleProvider:
                 self._task_start = len(history) + 1
                 return AgentTurnResult(actions=[parse_action_dict(raw) for raw in _NEW_DOCUMENT])
             if step["kind"] == "write":
-                table = not self._old_text and wants_table(step["what"], self._front_app_name())
+                table = self._writes_table(step["what"], self._front_app_name())
                 text = self._compose_table(step["what"]) if table else self._compose(step["what"])
                 self._opening, self._frame_before = True, None
                 self._task_start = len(history) + 1
@@ -2887,7 +3049,7 @@ class OpenAICompatibleProvider:
             request.abort()
 
     def _post_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        extra = {"on_start": self._track_request} if self._http is _http_json else {}
+        extra = {"on_start": self._track_request, "keep_open": self.keep_open} if self._http is _http_json else {}
         return self._http(
             f"{self.base_url}/chat/completions",
             method="POST",

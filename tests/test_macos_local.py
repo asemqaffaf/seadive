@@ -123,8 +123,8 @@ def test_resolve_macos_keycode() -> None:
 
 
 def test_build_screencapture_command() -> None:
-    cmd = build_screencapture_command("/tmp/out.png", display_index=2, include_cursor=True)
-    assert cmd == ["/usr/sbin/screencapture", "-x", "-C", "-D", "2", "-t", "png", "/tmp/out.png"]
+    cmd = build_screencapture_command("/tmp/out.jpg", display_index=2, include_cursor=True)
+    assert cmd == ["/usr/sbin/screencapture", "-x", "-C", "-D", "2", "-t", "jpg", "/tmp/out.jpg"]
 
 
 def test_macos_driver_screenshot_downscales_retina() -> None:
