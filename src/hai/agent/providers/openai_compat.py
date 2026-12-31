@@ -26,7 +26,7 @@ import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
-from typing import Any
+from typing import Any, TypeVar
 
 from PIL import Image
 
@@ -38,6 +38,7 @@ from hai.agent.memory import (
     follow_up_message,
     is_open_already,
     length_wish,
+    means_result,
     names_task,
     next_sum,
     points_here,
@@ -656,12 +657,27 @@ def _take_kept(address: _Address) -> http.client.HTTPConnection | None:
     return None
 
 
-def connect_early(url: str, timeout_sec: float = 5.0) -> None:
-    """Open a connection for the first request before it is known. Nothing is sent, so it costs nothing."""
-    state, address = _RequestDeadlineState(timeout_sec), _address(url)
-    with contextlib.suppress(OSError):
-        _keep(address, _connect(address, state), state)
-    state.abort()  # Closes what is left of an attempt that failed.
+def connect_early(url: str, count: int = 1, timeout_sec: float = 5.0) -> None:
+    """Have connections ready for the next requests before those are known. Nothing is sent, so it costs nothing."""
+    address, now = _address(url), time.monotonic()
+
+    def _open() -> None:
+        state = _RequestDeadlineState(timeout_sec)
+        with contextlib.suppress(OSError):
+            _keep(address, _connect(address, state), state)
+        state.abort()  # Closes what is left of an attempt that failed.
+
+    with _kept_lock:
+        old = [kept for kept in _kept.get(address, []) if now - kept[0] >= KEEP_CONNECTION_SEC]
+        _kept[address] = fresh = [kept for kept in _kept.get(address, []) if kept not in old]
+        missing = count - len(fresh)
+    for _, connection in old:
+        connection.close()
+    threads = [threading.Thread(target=_open, name="hai-connect", daemon=True) for _ in range(missing)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
 
 @contextlib.contextmanager
@@ -1596,11 +1612,47 @@ def _reply_text(resp: Mapping[str, Any]) -> str:
     return str(message.get("content") or message.get("reasoning_content") or "")
 
 
+_Result = TypeVar("_Result")
+
+
+def _in_background(work: Callable[[], _Result]) -> Future[_Result]:
+    """Like an executor, but the app can quit while the work goes on."""
+    result: Future[_Result] = Future()
+
+    def _run() -> None:
+        try:
+            result.set_result(work())
+        except Exception as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=_run, name="hai-early", daemon=True).start()
+    return result
+
+
+def _joined_format(name: str, *formats: Mapping[str, Any]) -> dict[str, Any]:
+    """The form of a reply that has everything the replies in these formats have."""
+    schemas = [form["json_schema"]["schema"] for form in formats]
+    schema = {
+        "type": "object",
+        "properties": {key: part for schema in schemas for key, part in schema["properties"].items()},
+        "required": [key for schema in schemas for key in schema["required"]],
+        "additionalProperties": False,
+    }
+    return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
+
+
+FOLLOW_UP_AND_PLAN_PROMPT = (
+    FOLLOW_UP_PROMPT.replace('"request":"..."}\n', '"request":"...","steps":[...]}\n', 1) + '\nThen fill "steps" for this complete request. '
+)
+FOLLOW_UP_AND_PLAN_FORMAT = _joined_format("request_and_plan", FOLLOW_UP_RESPONSE_FORMAT, PLAN_RESPONSE_FORMAT)
+
+
 class OpenAICompatibleProvider:
     """AgentProvider for LM Studio, Ollama, vLLM, and other OpenAI-compatible LAN vision servers."""
 
     keep_open = False  # Whether the connection stays open for the next request.
     asks_ahead = False  # Whether to ask two things at once. A model on this Mac would only get slower.
+    joins_questions = False  # Whether to ask one bigger question instead of two in a row. A small model would mix them up.
 
     def __init__(
         self,
@@ -1683,6 +1735,8 @@ class OpenAICompatibleProvider:
         self._return_to: str | None = None  # The app of the earlier task, if the user is somewhere else now.
         self.request = ""  # The goal as a complete request, including what a follow-up refers to.
         self._early: dict[tuple[str, str], Future[dict[str, Any]]] = {}  # Asked before the answer is needed.
+        self._thoughts: tuple[str, Future[list[dict[str, str]]]] | None = None  # A goal and its plan, begun by think_ahead.
+        self._known_steps: tuple[str, Any] = ("", None)  # A request, and its steps if they came with it.
         self._request_lock = threading.Lock()
         self._request: _RequestDeadlineState | None = None
         self._cancelled = False
@@ -1700,6 +1754,8 @@ class OpenAICompatibleProvider:
         self._found: list[str] = []
         self._first_answer: str | None = None
         self._frame_before: ScreenFrame | None = None
+        self._above: ScreenFrame | None = None  # The top of the page that the next question is about.
+        self._looked_at: ScreenFrame | None = None  # What did not have the answer.
         self._retried_writing = False
         self._last_message: str | None = None
         # Local models can spend most of each step on hidden reasoning; None keeps it on.
@@ -1817,11 +1873,14 @@ class OpenAICompatibleProvider:
         opening, rest = leading_steps(message, self._apps())
         if opening and (not rest or not needs_plan(rest)):
             return message  # "Open Safari" stands on its own.
+        question: tuple[str, str, Mapping[str, Any]] = FOLLOW_UP_PROMPT, follow_up_message(self.past_requests, message), FOLLOW_UP_RESPONSE_FORMAT
+        if self.joins_questions and needs_plan(rest):
+            system, text, _ = question
+            apps = self._apps()
+            now = self._situation(message, apps, self._front_app_name())
+            question = FOLLOW_UP_AND_PLAN_PROMPT + self._plan_prompt(apps), f"{now}\n\n{text}", FOLLOW_UP_AND_PLAN_FORMAT
         try:
-            text = follow_up_message(self.past_requests, message)
-            if needs_plan(rest):  # Most requests stand on their own, and then this is the next question.
-                self._ask_early(*self._plan_question(message, self._apps(), self._front_app_name()))
-            reply = self._ask_json(FOLLOW_UP_PROMPT, text, FOLLOW_UP_RESPONSE_FORMAT)
+            reply = self._ask_json(*question)
         except ModelFormatError:
             return message
         except ProviderError as exc:
@@ -1830,6 +1889,8 @@ class OpenAICompatibleProvider:
             return message
         request = str(reply.get("request") or "").strip()
         if reply.get("kind") not in ("redo", "next") or not request:
+            if reply.get("kind") == "new":
+                self._known_steps = message, reply.get("steps")
             return message
         front = self._front_app_name()
         if points_here(message) and front and all(past.app != front for past in self.past_requests):
@@ -1841,6 +1902,7 @@ class OpenAICompatibleProvider:
             about = recent[-1]  # Small models pick any of them for "how much is it?".
         self._set_return(about, message)
         self._about = (message, about)
+        self._known_steps = request, reply.get("steps")
         return with_own_words(message, request, about)
 
     def _goes_back(self, about: PastRequest, message: str) -> bool:
@@ -1875,12 +1937,10 @@ class OpenAICompatibleProvider:
             system += f"\nInstructions from the user (always follow these):\n{self.custom_instructions}\n"
         return system
 
-    def _plan_question(self, goal: str, apps: Sequence[str], front: str | None) -> tuple[str, str, Mapping[str, Any]]:
-        lines = [f"App in front: {front or 'unknown'}"]
-        if named := apps_named_in(goal, apps):
-            lines.append(f"Installed apps named in the request: {', '.join(named)}")
-        lines.append(f"Request: {goal}")
-        return self._plan_prompt(apps), "\n".join(lines), PLAN_RESPONSE_FORMAT
+    @staticmethod
+    def _situation(goal: str, apps: Sequence[str], front: str | None) -> str:
+        named = apps_named_in(goal, apps)
+        return f"App in front: {front or 'unknown'}" + (f"\nInstalled apps named in the request: {', '.join(named)}" if named else "")
 
     def _make_plan(self, goal: str) -> list[dict[str, str]]:
         """The steps of a goal: without the model for simple commands, else from one quick text-only call."""
@@ -1907,8 +1967,13 @@ class OpenAICompatibleProvider:
         fallback = [*opening, {"kind": "on_screen", "task": rest or goal}]
         if self.reasoning_effort is None or not needs_plan(rest):
             return fallback
+        request, known = self._known_steps
         try:
-            reply = self._ask_json(*self._plan_question(goal, apps, front))
+            reply = (
+                {"steps": known}
+                if known and request == goal
+                else self._ask_json(self._plan_prompt(apps), f"{self._situation(goal, apps, front)}\nRequest: {goal}", PLAN_RESPONSE_FORMAT)
+            )
         except ModelFormatError:
             return fallback
         except ProviderError as exc:
@@ -1923,50 +1988,57 @@ class OpenAICompatibleProvider:
                 steps = steps[1:]
         return steps or fallback
 
+    def _plan_for(self, goal: str) -> list[dict[str, str]]:
+        self.request = self._complete_request(goal)
+        return self._make_plan(self.request)
+
+    def _about_the_screen(self, message: str) -> str | None:
+        """The message, with what it refers to, if it asks for something that is probably on screen already."""
+        if not only_asks(message):
+            return None
+        if points_here(message):
+            return message
+        if self.past_requests and self.past_requests[-1].app == self._front_app_name() and means_result(message):
+            past = self.past_requests[-1]
+            return f"{message} (this is about the earlier request: {past.meant}; its result: {past.result})"
+        return None
+
+    def think_ahead(self, goal: str) -> None:
+        """Begin with the plan while the first screenshot is taken, because it does not need one."""
+        if self._apps_known() and not small_talk(goal):
+            self._thoughts = goal, _in_background(lambda: self._plan_for(goal))
+
     def _ask_early(self, system: str, text: str, response_format: Mapping[str, Any], max_tokens: int = 0) -> None:
         """Ask something that will probably be needed, while something else goes on. _ask_json picks up the answer."""
-        if not self.asks_ahead:
-            return
-        answer: Future[dict[str, Any]] = Future()
-        self._early[system, text] = answer
-
-        def _ask() -> None:
-            try:
-                answer.set_result(self._send_json(system, text, response_format, max_tokens=max_tokens))
-            except Exception as exc:
-                answer.set_exception(exc)
-
-        threading.Thread(target=_ask, name="hai-early", daemon=True).start()
+        if self.asks_ahead:
+            self._early[system, text] = _in_background(lambda: self._send_json(system, text, response_format, max_tokens=max_tokens))
 
     def _ask_json(
         self,
         system: str,
         text: str,
         response_format: Mapping[str, Any],
-        frame: ScreenFrame | None = None,
+        frames: Sequence[ScreenFrame] = (),
         max_tokens: int = 0,
         think: bool = False,
     ) -> dict[str, Any]:
         self._items_now = None  # The window can change while the model thinks.
-        early = self._early.pop((system, text), None) if frame is None else None
-        return early.result() if early else self._send_json(system, text, response_format, frame, max_tokens, think)
+        early = None if frames else self._early.pop((system, text), None)
+        return early.result() if early else self._send_json(system, text, response_format, frames, max_tokens, think)
 
     def _send_json(
         self,
         system: str,
         text: str,
         response_format: Mapping[str, Any],
-        frame: ScreenFrame | None = None,
+        frames: Sequence[ScreenFrame] = (),
         max_tokens: int = 0,
         think: bool = False,
     ) -> dict[str, Any]:
         content: Any = text
-        if frame is not None:
-            image = base64.b64encode(frame.image_bytes).decode("ascii")
-            content = [
-                {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": f"data:{frame.mime_type};base64,{image}"}},
-            ]
+        if frames:
+            urls = [f"data:{frame.mime_type};base64,{base64.b64encode(frame.image_bytes).decode('ascii')}" for frame in frames]
+            content = [{"type": "text", "text": text}, *({"type": "image_url", "image_url": {"url": url}} for url in urls)]
         if think and (budget := THINKING_TOKENS.get(self.thinking)):
             schema = response_format["json_schema"]["schema"]
             # A forced schema would make the model answer at once, and one in the text is sometimes sent back as the reply.
@@ -2005,9 +2077,10 @@ class OpenAICompatibleProvider:
 
     def _window_items(self) -> list[ScreenItem]:
         """The items on screen. Reading a big window takes seconds, so one look serves everything that is decided at once."""
-        if self._items_now is None or not self._in_step:
-            self._items_now = self.screen_items_fn() if self.screen_items_fn is not None else []
-        return list(self._items_now)
+        items = self._items_now
+        if items is None or not self._in_step:
+            items = self._items_now = self.screen_items_fn() if self.screen_items_fn is not None else []
+        return list(items)
 
     def _sum_on_screen(self) -> tuple[str, str] | None:
         """The typed sum with its result, if the calculator shows the right one."""
@@ -2020,7 +2093,18 @@ class OpenAICompatibleProvider:
 
     def _answer(self, goal: str, frame: ScreenFrame) -> tuple[str | None, str]:
         """What the user asked for, or None if it is not visible, and the facts it is based on."""
-        lines = [f"User request: {goal}"]
+        if self._looked_at is not None and not screen_changed(self._looked_at, frame, min_width=1):
+            return None, ""  # It did not have the answer, and it is still the same.
+        answer, seen = self._ask_for_answer(goal, frame)
+        self._looked_at = frame if answer is None else None
+        return answer, seen
+
+    def _ask_for_answer(self, goal: str, frame: ScreenFrame) -> tuple[str | None, str]:
+        lines, frames = [f"User request: {goal}"], [frame]
+        if self._above is not None and screen_changed(self._above, frame, min_width=1):
+            lines.append("The pictures show the same page, from top to bottom.")
+            frames.insert(0, self._above)
+        self._above = None
         if self._found:
             lines.append("Seen on earlier screens, also part of the answer:\n" + "\n".join(f"- {n}" for n in self._found))
         sums_shown = ""
@@ -2041,7 +2125,7 @@ class OpenAICompatibleProvider:
             if needs_wide_look(goal) and (ranked := rankings(rows, written=self._text_written())):
                 lines.append("The rows above, sorted by their numbers:\n" + _escape_lines("\n".join(ranked)))
         try:
-            reply = self._ask_json(ANSWER_PROMPT, "\n".join(lines), ANSWER_RESPONSE_FORMAT, frame, think=True)
+            reply = self._ask_json(ANSWER_PROMPT, "\n".join(lines), ANSWER_RESPONSE_FORMAT, frames, think=True)
         except ModelFormatError:
             return None, ""
         answer = str(reply.get("answer") or "").strip()
@@ -2205,8 +2289,19 @@ class OpenAICompatibleProvider:
         if not history and (reply := small_talk(goal)):
             return AgentTurnResult(done=True, final_text=reply)
         if not history and self._plan_goal is None and self._apps_known():
-            self.request = self._complete_request(goal)
-            self._plan, self._plan_goal = self._make_plan(self.request), goal
+            early, self._thoughts = self._thoughts, None
+            if early is not None and self.asks_ahead and (question := self._about_the_screen(goal)):
+                # The plan is made meanwhile, so a look costs no time if the answer is somewhere else.
+                answer, _ = self._answer(question, frame)
+                if answer and not _NOT_SHOWN.search(answer):
+                    self.request = self.request or goal
+                    return AgentTurnResult(done=True, final_text=answer)
+                self._looked_at = frame
+            if early is not None and early[0] != goal:
+                early[1].exception()  # The user added something meanwhile. Wait, because both would use the same notes.
+                self._old_text, self._continues, self._about = None, False, None
+            self._plan = early[1].result() if early is not None and early[0] == goal else self._plan_for(goal)
+            self._plan_goal = goal
             if self._return_to and not str(self._plan[0]["kind"]).startswith("open_"):
                 self._plan.insert(0, {"kind": OPEN_APP_KIND, "name": self._return_to})
             self._write_early()
@@ -2332,12 +2427,15 @@ class OpenAICompatibleProvider:
                         return AgentTurnResult(actions=[parse_action_dict(scroll_to_top(in_view))])
                 if opening := self._open_result(history):
                     return opening
+                look_further = needs_wide_look(goal) and self._scrolls == 0 and self._reads_website()
+                if look_further and self.joins_questions:
+                    self._scrolls, self._above = 1, frame
+                    return AgentTurnResult(actions=[parse_action_dict(_SCROLL_FOR_ANSWER)])
                 answer, seen = self._sum_on_screen() or self._answer(goal, frame)
                 if (answer is None or _NOT_SHOWN.search(answer)) and self._belongs_on_web():
                     self._plan.insert(self._position, {"kind": OPEN_WEBSITE_KIND, "site": "google.com", "search": self.request})
                     self._scrolls = 0
                     continue
-                look_further = needs_wide_look(goal) and self._scrolls == 0 and self._reads_website()
                 if self._scrolls < (MAX_ANSWER_SCROLLS if answer is None else int(look_further)):
                     self._scrolls += 1
                     if answer is not None:

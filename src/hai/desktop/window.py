@@ -143,6 +143,9 @@ class DesktopJsBridge:
     ) -> dict[str, Any]:
         return self._controller.submit_command(text, from_hud=from_hud, mode=mode)
 
+    def get_ready(self) -> dict[str, Any]:
+        return self._controller.get_ready()
+
     def toggle_voice(self) -> dict[str, Any]:
         return self._controller.toggle_voice()
 

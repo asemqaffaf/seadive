@@ -25,9 +25,18 @@ from hai.agent.loop import (
 )
 from hai.agent.memory import REMEMBERED, PastRequest
 from hai.agent.shortcuts import SHORTHAND_WAIT_PREFIX, installed_apps, small_talk
-from hai.agent.providers.cloud import ChatGPTProvider, ClaudeProvider, CloudProvider, GeminiProvider, list_cloud_models
+from hai.agent.providers.cloud import (
+    CHATGPT_URL,
+    GEMINI_URL,
+    ChatGPTProvider,
+    ClaudeProvider,
+    CloudProvider,
+    GeminiProvider,
+    list_cloud_models,
+)
 from hai.agent.providers.openai_compat import (
     OpenAICompatibleProvider,
+    connect_early,
     list_openai_compatible_models,
     list_server_models,
     redact_url,
@@ -670,6 +679,13 @@ class DesktopController:
 
         threading.Thread(target=_prepare, name="hai-prepare", daemon=True).start()
 
+    def get_ready(self) -> dict[str, Any]:
+        """The user has begun to type, so connect to the service that will be asked. Nothing is sent to it yet."""
+        service = {"chatgpt": (CHATGPT_URL, ChatGPTProvider), "gemini": (GEMINI_URL, GeminiProvider)}.get(self._config.provider)
+        if service is not None:
+            threading.Thread(target=connect_early, args=(service[0], service[1].connections), name="hai-connect", daemon=True).start()
+        return {"ok": True}
+
     def tidy_up(self) -> None:
         """Delete old screenshots and shorten the log, at most once a day."""
         now = time.monotonic()
@@ -866,7 +882,8 @@ class DesktopController:
             return {"ok": False, "models": [], "error": escape_control_chars(str(exc))}
         except Exception as exc:
             return {"ok": False, "models": [], "error": f"Connection failed ({type(exc).__name__})."}
-        return {"ok": True, "models": [escape_control_chars(m) for m in models], "error": None}
+        note = GeminiProvider.note_about(self._config.model or "") if provider == "gemini" else ""
+        return {"ok": True, "models": [escape_control_chars(m) for m in models], "error": None, "note": escape_control_chars(note)}
 
     def open_key_page(self) -> dict[str, Any]:
         """Open the page where the user can make a key for the chosen service."""
@@ -1003,6 +1020,7 @@ class DesktopController:
             return {"ok": True, "listening": False, "transcript": escape_control_chars(committed)}
 
         self._speaker.stop()
+        self.get_ready()
 
         def _on_partial(text: str) -> None:
             with self._lock:

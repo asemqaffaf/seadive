@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.9
+
+- Gemini is faster again. Seadive asks Google's two quickest models at the same time and takes the first answer. It also plans during the first screenshot and asks one question where it asked two before.
+- With Gemini, a question about what is on screen is usually answered from the first screenshot.
+- After opening a website in the browser in front, Seadive goes on as soon as the page is there, not after a fixed time.
+- The settings offer only the Gemini models that are worth choosing. The list comes from Google and has the newest model of each kind, without those that Google is replacing.
+- If the Gemini model you chose is slow or has reached its limit, the settings say so.
+
 ## 0.3.8
 
 - Gemini should be several times faster. It now works like Claude, ChatGPT and the local models: it plans the task once, opens apps and websites without asking, reads windows as text and can do several steps per reply. Before, every click and key was a request of its own with a large screenshot.

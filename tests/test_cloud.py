@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -31,7 +33,7 @@ from hai.safety.gate import SafetyGate, SafetyPolicy
 
 FORMATS = [
     base.NEXT_STEP_RESPONSE_FORMAT, base.STAY_RESPONSE_FORMAT, base.ANSWER_RESPONSE_FORMAT, base.WRITE_RESPONSE_FORMAT,
-    CHECK_RESPONSE_FORMAT, FOLLOW_UP_RESPONSE_FORMAT, PLAN_RESPONSE_FORMAT, LIST_FORMAT,
+    CHECK_RESPONSE_FORMAT, FOLLOW_UP_RESPONSE_FORMAT, PLAN_RESPONSE_FORMAT, LIST_FORMAT, base.FOLLOW_UP_AND_PLAN_FORMAT,
     list_response_format(5, True), table_format("a table with 3 rows"),
 ]  # fmt: skip
 
@@ -45,6 +47,7 @@ class Service:
         self.replies: list[tuple[int, Any]] = []
         self.reply_to: Callable[[dict[str, Any]], tuple[int, Any]] | None = None  # By the request, instead of `replies`.
         self.wait = 0.0
+        self.retired = ""  # Google's page about the models it retires.
         self.connections = 0
         self.hangs_up = False  # After each reply, without saying so before.
         service = self
@@ -60,7 +63,13 @@ class Service:
                 pass
 
             def do_GET(self) -> None:
-                self._answer()
+                if "deprecations" in self.path:
+                    self.send_response(200 if service.retired else 404)
+                    self.send_header("Content-Length", str(len(service.retired)))
+                    self.end_headers()
+                    self.wfile.write(service.retired.encode())
+                else:
+                    self._answer()
 
             def do_POST(self) -> None:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -93,10 +102,14 @@ class Service:
 
 @pytest.fixture
 def service(monkeypatch: pytest.MonkeyPatch) -> Iterator[Service]:
-    monkeypatch.setattr(GeminiProvider, "_busy_until", {})
+    monkeypatch.setattr(GeminiProvider, "_rests", {})
     monkeypatch.setattr(GeminiProvider, "_refused", set())
+    monkeypatch.setattr(GeminiProvider, "_lites", ("", FLASH))
+    monkeypatch.setattr(GeminiProvider, "_listed_at", -math.inf)
+    monkeypatch.setattr(cloud, "_retired", (-math.inf, frozenset()))
     monkeypatch.setattr(base, "_kept", {})
     made = Service()
+    monkeypatch.setattr(cloud, "GEMINI_RETIRED_URL", f"{made.url}/deprecations.md")
     yield made
     made.server.shutdown()
     made.server.server_close()
@@ -207,27 +220,120 @@ def test_what_gemini_is_sent(service: Service) -> None:
     assert service.headers[0]["Authorization"] == "Bearer test-key"
 
 
-def test_a_busy_gemini_model_is_replaced_at_once_and_for_a_while(service: Service) -> None:
-    busy = 503, [{"error": {"message": "overloaded"}}]
-    service.reply_to = lambda request: busy if request["model"] == LITE else ITEMS
-    started = time.monotonic()
-    assert make("gemini", service)._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
-    assert time.monotonic() - started < 0.9
-    make("gemini", service)._ask_json("s", "t", LIST_FORMAT)  # The next task does not try it first either.
-    assert [request["model"] for request in service.requests] == [LITE, FLASH, FLASH]
+def soon(happened: Callable[[], bool]) -> bool:
+    """Whether something in the background happens within two seconds."""
+    deadline = time.monotonic() + 2.0
+    while not happened() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return happened()
 
 
-def test_a_slow_gemini_model_gets_company(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
+def by_model(**answers: tuple[float, tuple[int, Any]]) -> Callable[[dict[str, Any]], tuple[int, Any]]:
+    """How long each model needs, and its answer. The names are without dashes; the others answer at once."""
+
     def _reply(request: dict[str, Any]) -> tuple[int, Any]:
-        time.sleep(3.0 if request["model"] == "gemini-chosen" else 0.0)
-        return ITEMS
+        seconds, answer = answers.get(re.sub(r"[-.]", "_", request["model"].removeprefix("gemini-")), (0.0, ITEMS))
+        time.sleep(seconds)
+        return answer
 
-    monkeypatch.setitem(cloud.PATIENCE_SEC, "minimal", 0.2)
-    service.reply_to = _reply
-    started = time.monotonic()
-    assert make("gemini", service, model="gemini-chosen")._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
-    assert 0.2 <= time.monotonic() - started < 1.5
-    assert [request["model"] for request in service.requests] == ["gemini-chosen", LITE]
+    return _reply
+
+
+def ask(service: Service, model: str | None = None) -> tuple[Any, float, list[str]]:
+    """The answer to one question, how long it took, and the models that were asked."""
+    before, started = len(service.requests), time.monotonic()
+    answer = make("gemini", service, model=model)._ask_json("s", "t", LIST_FORMAT)["items"]
+    took = time.monotonic() - started
+    return answer, took, [request["model"] for request in service.requests[before:]]
+
+
+BUSY = 503, [{"error": {"message": "overloaded"}}]
+OTHER_ITEMS = chatgpt_reply('{"items": ["b"]}')
+
+
+def test_a_busy_gemini_model_is_replaced_at_once_and_for_a_while(service: Service) -> None:
+    service.reply_to = by_model(flash_lite_latest=(0.0, BUSY))
+    answer, took, asked = ask(service)
+    assert (answer, asked) == (["a"], [LITE, FLASH]) and took < 0.9
+    assert ask(service)[2] == [FLASH]  # The next task does not try it first either.
+
+
+def test_the_chosen_gemini_model_and_a_quick_one_are_asked_at_the_same_time(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(cloud.PATIENCE_SEC, "minimal", 0.8)
+    service.reply_to = by_model(chosen=(0.3, OTHER_ITEMS))
+    answer, took, asked = ask(service, "gemini-chosen")
+    assert answer == ["b"] and took < 0.8 and sorted(asked) == ["gemini-chosen", LITE]  # It has a moment to be the first.
+    assert GeminiProvider.note_about("gemini-chosen") == ""
+
+    service.reply_to = by_model(chosen=(3.0, OTHER_ITEMS))
+    answer, took, _ = ask(service, "gemini-chosen")
+    assert answer == ["a"] and 0.8 <= took < 1.5  # The quick one had answered long ago.
+    assert GeminiProvider.note_about("gemini-chosen") == "gemini-chosen is slow, so a quicker model answers for now."
+    answer, took, asked = ask(service, "gemini-chosen")
+    assert (answer, asked) == (["a"], [LITE]) and took < 0.5  # So it is not even asked for a while.
+
+
+def test_the_two_quick_gemini_models_race(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(cloud.PATIENCE_SEC, "minimal", 1.0)
+    GeminiProvider.learn_models(["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-4-flash-lite-preview"])
+    older = "gemini-3.1-flash-lite"
+    both_slow = {"3_1_flash_lite": (3.0, ITEMS), "flash_lite_latest": (3.0, ITEMS)}
+    service.reply_to = by_model(**{**both_slow, "3_1_flash_lite": (0.1, ITEMS), "3_5_flash_lite": (0.1, ITEMS)})
+    for _ in range(2):  # Bad luck is no reason to leave one out the next time.
+        answer, took, asked = ask(service)
+        assert (answer, sorted(asked)) == (["a"], [older, LITE]) and took < 0.5
+    # The alias stands for the newest one, so that is not asked twice.
+    assert sorted(ask(service, "gemini-3.5-flash-lite")[2]) == [older, "gemini-3.5-flash-lite"]
+
+    service.reply_to = by_model(flash_lite_latest=(0.0, BUSY), **{"3_1_flash_lite": (0.3, ITEMS)})
+    answer, took, asked = ask(service)
+    assert (answer, sorted(asked)) == (["a"], [older, LITE]) and took < 0.5  # The big model is not needed.
+
+    GeminiProvider._rests.clear()
+    service.reply_to = by_model(**both_slow)
+    answer, took, asked = ask(service)
+    assert (answer, asked[2:]) == (["a"], [FLASH]) and 1.0 <= took < 1.5  # It is bigger, so it only helps out.
+    assert ask(service)[2] == [FLASH]  # Both had much more time and were still not there.
+
+
+def test_the_first_question_takes_in_a_model_that_is_listed_meanwhile(service: Service) -> None:
+    service.reply_to = by_model(flash_lite_latest=(3.0, ITEMS))
+    lites = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    threading.Timer(0.3, GeminiProvider.learn_models, [lites]).start()
+    answer, took, asked = ask(service)
+    assert (answer, asked) == (["a"], [LITE, "gemini-3.1-flash-lite"]) and 0.3 <= took < 1.0
+
+
+def test_a_gemini_model_rests_longer_each_time_until_it_answers(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, now = make("gemini", service), [1000.0]
+    monkeypatch.setattr(cloud.time, "monotonic", lambda: now[0])
+    for pause in (60.0, 120.0, 240.0):
+        assert provider._line() == [LITE, FLASH]
+        provider._rest(LITE, "is slow")
+        provider._rest(LITE, "is slow")  # Two questions at once found it out.
+        assert provider._line() == [FLASH, LITE]
+        now[0] += pause - 1.0
+        assert provider._line() == [FLASH, LITE]
+        now[0] += 2.0
+    provider._rest(LITE, "has reached its limit for today", cloud.HOUR)
+    now[0] += cloud.HOUR - 1.0
+    assert provider._line() == [FLASH, LITE]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "why", "at_least"),
+    [
+        (503, "overloaded", "is overloaded", 0.0),
+        (0, "", "cannot be reached", 0.0),
+        (404, "not found", "is not available", cloud.DAY),
+        (429, "* Quota exceeded for metric: free_tier_requests, limit: 0", "is not free", cloud.DAY),
+        (429, '{"quotaId": "GenerateRequestsPerDayPerProjectPerModel"}', "limit for today", cloud.HOUR),
+        (429, 'limit: 10, "retryDelay": "31s"', "too many requests", 31.0),
+    ],
+)
+def test_how_long_a_gemini_model_is_no_use(status: int, body: str, why: str, at_least: float) -> None:
+    said, seconds = cloud._why_not(status, body)
+    assert why in said and seconds == at_least
 
 
 def test_gemini_does_not_wait_for_ever(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,12 +346,12 @@ def test_gemini_does_not_wait_for_ever(service: Service, monkeypatch: pytest.Mon
 
 
 def test_all_gemini_models_are_asked_again_when_they_are_busy(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
-    pauses: list[float] = []
-    monkeypatch.setattr(cloud.time, "sleep", pauses.append)
+    monkeypatch.setattr(cloud, "ALL_BUSY_SEC", 0.2)
     service.replies = [(429, {"error": {"message": "You exceeded your current quota, check your billing details"}})]
+    started = time.monotonic()
     with pytest.raises(ProviderError, match="too many requests"):
         make("gemini", service)._ask_json("s", "t", LIST_FORMAT)
-    assert len(service.requests) == 6 and len([p for p in pauses if p == 1.0]) == 2
+    assert len(service.requests) == 6 and 0.4 <= time.monotonic() - started < 1.2  # Two pauses
 
 
 TOO_LITTLE = "Thinking level MINIMAL is not supported for this model."
@@ -276,10 +382,11 @@ def test_gemini_is_asked_in_another_way_if_it_refuses_one(
 
     service.reply_to = _reply
     for _ in range(2):  # The next task knows it already.
-        assert make("gemini", service, model="gemini-4-carbon")._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
+        assert make("gemini", service)._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
+        time.sleep(0.1)
     assert [(request["reasoning_effort"], "response_format" in request) for request in service.requests] == [*ways, ways[-1]]
-    assert {request["model"] for request in service.requests} == {"gemini-4-carbon"}
-    assert service.connections == 1  # It stays open after an error.
+    assert {request["model"] for request in service.requests} == {LITE}
+    assert service.connections <= 3  # They stay open after an error: the first one and the two for the next question.
 
 
 def test_a_schema_that_gemini_refuses_does_not_spoil_the_others(service: Service) -> None:
@@ -299,6 +406,7 @@ GEMINI_ERRORS = [
     (400, "Invalid JSON payload", "", "refused the request: Invalid JSON payload"),
     (404, "models/gemini-old is not found", "", "has no model 'gemini-old'"),
     (429, "You exceeded your current quota", "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "for today"),
+    (429, "Quota exceeded for metric: free_tier_requests, limit: 0, model: gemini-old", "", "does not offer this model for free"),
     (429, "Your prepayment credits are depleted", "", "no credit left"),
     (503, "This model is overloaded", "", "has a problem right now"),
 ]
@@ -308,11 +416,14 @@ GEMINI_ERRORS = [
 def test_errors_of_gemini_say_what_to_do(
     status: int, said: str, quota: str, shown: str, service: Service, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cloud.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(cloud, "ALL_BUSY_SEC", 0.0)
     service.replies = [(status, [{"error": {"code": status, "message": said, "details": ["x" * 400, {"quotaId": quota}]}}])]
     with pytest.raises(ProviderError, match=shown):
         make("gemini", service, model="gemini-old")._ask_json("s", "t", LIST_FORMAT)
-    assert len(service.requests) == (4 if "payload" in said else 1 if status in (400, 404) else 9)
+    asked = [request["model"] for request in service.requests]
+    assert set(asked) <= {"gemini-old", LITE, FLASH}
+    if status != 400:  # One that will not answer today is not asked again.
+        assert asked.count("gemini-old") == (1 if status == 404 or quota or "limit: 0" in said else 3)
 
 
 def test_an_error_does_not_end_the_wait_for_another_answer(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,7 +441,10 @@ def test_an_error_does_not_end_the_wait_for_another_answer(service: Service, mon
 class Mac(MockDriver):
     """Whatever is opened comes to the front at once, and the screen changes with every action."""
 
-    front = "Code"
+    def __init__(self, front: str = "Code") -> None:
+        super().__init__()
+        self.front = front
+        self.when_looked: list[float] = []
 
     def get_frontmost_app(self) -> tuple[int | None, str | None]:
         return (len(self.front), self.front)
@@ -340,31 +454,36 @@ class Mac(MockDriver):
         self.front = target
 
     def screenshot(self, *args: Any, **kwargs: Any) -> ScreenFrame:
+        self.when_looked.append(time.monotonic())
+        time.sleep(0.02)
         return frame(800 + 10 * len(self.events), 500)
 
 
-def do_task(name: str, service: Service, goal: str, past: list[PastRequest], **replies: Any) -> tuple[Any, list[tuple[str, int]]]:
-    """Runs a task with a service that needs a moment for each reply. Also gives what it was asked, and how many
-    questions it had at that time."""
-    asked: list[tuple[str, int]] = []
-    now_open: list[str] = []
+def do_task(
+    name: str, service: Service, goal: str, past: list[PastRequest], front: str = "Code", notes: str = "",
+    answers: dict[str, Any] | None = None, **replies: Any,
+) -> tuple[Any, list[tuple[str, float]], str | None]:  # fmt: skip
+    """Runs a task with a service that needs a moment for each reply. Also gives what it was asked and when, and the
+    last words of Seadive. The notes are what the user adds at once."""
+    asked: list[tuple[str, float]] = []
 
     def _reply(request: dict[str, Any]) -> tuple[int, Any]:
         about = request["response_format"]["json_schema"]["name"]
-        now_open.append(about)
-        asked.append((about, len(now_open)))
+        asked.append((about, time.monotonic()))
         time.sleep(0.3)
-        now_open.remove(about)
-        return chatgpt_reply(json.dumps(replies[about]))
+        return chatgpt_reply(json.dumps((replies if answers is None else answers)[about]))
 
     service.reply_to = _reply
-    provider, driver = make(name, service), Mac()
+    provider, driver, added = make(name, service), Mac(front), [notes] if notes else []
     provider.installed_apps_fn = lambda: ["Notes", "TextEdit"]
     provider.front_app_fn = lambda: driver.front
     provider.past_requests = past
     gate = SafetyGate(policy=SafetyPolicy(mode="super-access"), confirm_fn=lambda action, reason: True)
-    AgentLoop(driver=driver, provider=provider, safety_gate=gate, settle_delay_sec=0.0, sleep_fn=lambda _: None).run(goal)
-    return driver, asked
+    summary = AgentLoop(
+        driver=driver, provider=provider, safety_gate=gate, settle_delay_sec=0.0, sleep_fn=lambda _: None,
+        drain_steering_fn=lambda: [added.pop()] if added else [],
+    ).run(goal)  # fmt: skip
+    return driver, asked, summary.final_text
 
 
 RAIN = [{"kind": "open_app", "name": "TextEdit"}, {"kind": "new_document"}, {"kind": "write", "what": "a text about rain"}]
@@ -373,30 +492,137 @@ RAIN = [{"kind": "open_app", "name": "TextEdit"}, {"kind": "new_document"}, {"ki
 @pytest.mark.parametrize("name", ["chatgpt", "gemini"])
 def test_a_text_is_written_only_once(name: str, service: Service) -> None:
     replies = {"plan": {"steps": RAIN}, "text": {"title": "Rain", "text": "Rain falls on the hills."}, "check": {"evidence": "Rain", "result": "yes"}}
-    driver, asked = do_task(name, service, "open textedit and write a text about rain", [], **replies)
+    driver, asked, _ = do_task(name, service, "open textedit and write a text about rain", [], **replies)
     assert [about for about, _ in asked] == ["plan", "text"]
     assert "Rain falls on the hills." in str(driver.events)
 
 
-@pytest.mark.parametrize(("name", "at_once"), [("chatgpt", 1), ("gemini", 2)])
-def test_gemini_plans_while_it_finds_out_what_a_message_is_about(name: str, at_once: int, service: Service) -> None:
-    replies = {"plan": {"steps": RAIN}, "text": {"title": "", "text": "Rain falls on the hills."}, "request": {"kind": "new", "earlier": 1, "request": "x"}}
-    past = [PastRequest("open notes", "open notes", "Notes", "done")]
-    driver, asked = do_task(name, service, "open textedit and write a text about rain", past, **replies)
-    assert sorted(about for about, _ in asked) == ["plan", "request", "text"] and max(number for _, number in asked) == at_once
+NOTES = [PastRequest("open notes", "open notes", "Notes", "done")]
+
+
+@pytest.mark.parametrize(("name", "questions"), [("chatgpt", ["request", "plan", "text"]), ("gemini", ["request_and_plan", "text"])])
+def test_gemini_plans_while_it_finds_out_what_a_message_is_about(name: str, questions: list[str], service: Service) -> None:
+    about = {"kind": "new", "earlier": 1, "request": "x"}
+    text = {"title": "", "text": "Rain falls on the hills."}
+    replies = {"request": about, "plan": {"steps": RAIN}, "request_and_plan": {**about, "steps": RAIN}, "text": text}
+    driver, asked, _ = do_task(name, service, "open textedit and write a text about rain", NOTES, **replies)
+    assert [about for about, _ in asked] == questions
     assert "Rain falls on the hills." in str(driver.events)
 
 
-@pytest.mark.parametrize("name", ["chatgpt", "gemini"])
-def test_one_connection_serves_all_requests(name: str, service: Service) -> None:
+@pytest.mark.parametrize(
+    ("message", "meant", "questions"),
+    [
+        ("and one about rain", "open textedit and write a text about rain", ["request_and_plan", "text"]),
+        # The model made up a number, so the steps would be for something that the user did not say.
+        ("and one about rain", "open textedit and write a text about rain in 50 words", ["request_and_plan", "plan", "text"]),
+        # This is about the app in front, and not about the earlier request as the model thinks.
+        ("write one about rain here", "open textedit and write a text about rain", ["request_and_plan", "plan", "text"]),
+    ],
+)
+def test_steps_count_only_for_the_request_they_were_made_for(message: str, meant: str, questions: list[str], service: Service) -> None:
+    both = {"kind": "next", "earlier": 1, "request": meant, "steps": RAIN}
+    text = {"title": "", "text": "Rain falls on the hills."}
+    past = [PastRequest("write a text about cats", "open textedit and write a text about cats", "TextEdit", "done")]
+    _, asked, _ = do_task("gemini", service, message, past, request_and_plan=both, plan={"steps": RAIN}, text=text)
+    assert [about for about, _ in asked] == questions
+
+
+@pytest.mark.parametrize(("name", "pictures"), [("chatgpt", [1, 1]), ("gemini", [2])])
+def test_gemini_compares_what_is_on_a_page_with_one_question(name: str, pictures: list[int], service: Service) -> None:
+    steps = [{"kind": "open_website", "site": "amazon.com", "search": "lamp"}, {"kind": "answer"}]
+    answer = {"visible": True, "seen": "A 10, B 12", "answer": "Lamp A is the cheapest."}
+    goal = "go to amazon.com, search for lamps and tell me which one is the cheapest"
+    driver, _, said = do_task(name, service, goal, [], front="Safari", plan={"steps": steps}, answer=answer)
+    questions = [r["messages"][1]["content"] for r in service.requests if r["response_format"]["json_schema"]["name"] == "answer"]
+    assert [sum(part["type"] == "image_url" for part in question) for question in questions] == pictures
+    assert ("from top to bottom" in questions[0][0]["text"]) is (name == "gemini")
+    assert [kind for kind, _ in driver.events].count("scroll") == 1 and said == "Lamp A is the cheapest."
+
+
+def test_the_plan_is_made_while_the_first_screenshot_is_taken(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = {"plan": {"steps": RAIN}, "text": {"title": "", "text": "Rain falls on the hills."}}
+    look = Mac.screenshot
+    monkeypatch.setattr(Mac, "screenshot", lambda self, **size: (look(self, **size), time.sleep(0.1 if len(self.when_looked) == 1 else 0))[0])
+    driver, asked, _ = do_task("gemini", service, "open textedit and write a text about rain", [], **replies)
+    assert [about for about, _ in asked] == ["plan", "text"] and asked[0][1] < driver.when_looked[0] + 0.1
+
+
+ANSWERED = {"visible": True, "seen": "EUR 88", "answer": "It costs EUR 88."}
+FLIGHT = [PastRequest("find a flight to rome", "find a cheap flight to Rome", "Safari", "Delta Vento is the cheapest.")]
+
+
+@pytest.mark.parametrize(
+    ("goal", "past", "front", "looks_at_once"),
+    [
+        ("how much is it?", FLIGHT, "Safari", True),
+        ("what does this page say about luggage?", [], "Safari", True),
+        ("how much is it?", FLIGHT, "Code", False),  # The flight is in another app.
+        ("how much is it?", [], "Safari", False),  # There is nothing that "it" could be.
+        ("how much is a train to rome?", FLIGHT, "Safari", False),
+        ("open the second one and tell me how much it is", FLIGHT, "Safari", False),
+    ],
+)
+def test_a_question_about_the_screen_does_not_wait_for_a_plan(
+    goal: str, past: list[PastRequest], front: str, looks_at_once: bool, service: Service
+) -> None:
+    both = {"kind": "new", "earlier": 1, "request": goal, "steps": [{"kind": "answer"}]}
+    driver, asked, said = do_task("gemini", service, goal, past, front=front, request_and_plan=both, plan=both, answer=ANSWERED)
+    assert said == "It costs EUR 88." and sorted(about for about, _ in asked)[0] == "answer" and len(asked) == 2
+    assert (abs(asked[1][1] - asked[0][1]) < 0.2) is looks_at_once
+    question = next(r for r in service.requests if r["response_format"]["json_schema"]["name"] == "answer")
+    assert ("find a cheap flight to Rome" in json.dumps(question)) is (looks_at_once and bool(past))
+
+
+def test_the_plan_goes_on_if_the_screen_does_not_have_the_answer(service: Service) -> None:
+    steps = [{"kind": "open_website", "site": "google.com", "search": "delta vento price"}, {"kind": "answer"}]
+    both = {"kind": "next", "earlier": 1, "request": "find out the price of the Delta Vento flight to Rome", "steps": steps}
+    replies = [{"visible": False, "seen": "", "answer": ""}, ANSWERED]
+
+    class Answers(dict):  # type: ignore[type-arg]
+        def __missing__(self, about: str) -> Any:
+            return replies.pop(0)
+
+    monkey = Answers(request_and_plan=both)
+    driver, asked, said = do_task("gemini", service, "how much is it?", FLIGHT, "Safari", "", monkey)
+    assert [about for about, _ in asked].count("answer") == 2 and said == "It costs EUR 88."
+    assert "delta+vento+price" in str(driver.events)
+
+
+def test_the_same_picture_is_not_asked_about_twice(service: Service) -> None:
+    both = {"kind": "next", "earlier": 1, "request": "tell the price of the flight", "steps": [{"kind": "answer"}]}
+    not_there = {"visible": False, "seen": "", "answer": ""}
+    driver, asked, _ = do_task("gemini", service, "how much is it?", FLIGHT, front="Safari", request_and_plan=both, answer=not_there)
+    pictures = [json.dumps(r["messages"][1]["content"][1:]) for r in service.requests if isinstance(r["messages"][1]["content"], list)]
+    assert len(pictures) == len(set(pictures)) == 3 and [kind for kind, _ in driver.events].count("scroll") == 2
+
+
+def test_the_plan_is_made_again_if_the_user_adds_something_at_once(service: Service) -> None:
+    replies = {"plan": {"steps": RAIN}, "text": {"title": "", "text": "Rain falls on the hills."}}
+    driver, asked, _ = do_task("gemini", service, "open textedit and write a text about rain", [], notes="in Spanish", **replies)
+    assert [about for about, _ in asked] == ["plan", "plan", "text"]
+    assert "in Spanish" in service.requests[1]["messages"][1]["content"] and str(driver.events).count("Rain falls") == 1
+
+
+@pytest.mark.parametrize(("name", "connections"), [("chatgpt", 1), ("gemini", 2)])
+def test_the_connections_serve_all_requests(name: str, connections: int, service: Service) -> None:
     service.replies = [REPLY[name]('{"items": ["a"]}')]
     make(name, service).get_ready()  # Connects before there is anything to ask.
-    assert not service.requests
+    assert soon(lambda: service.connections == connections) and not service.requests
     for _ in range(2):  # Also for the next task.
         provider = make(name, service)
         for _ in range(2):
+            assert soon(lambda: len(next(iter(base._kept.values()))) == connections)
             assert provider._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
-    assert (service.connections, len(service.requests)) == (1, 4)
+    assert len(service.requests) == 4 and service.connections == connections
+
+
+def test_the_connection_of_the_slower_gemini_model_is_replaced_before_the_next_question(service: Service) -> None:
+    GeminiProvider.learn_models(["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+    service.reply_to = by_model(flash_lite_latest=(1.0, ITEMS), **{"3_1_flash_lite": (0.1, ITEMS)})
+    base.connect_early(service.url, 2)
+    assert ask(service)[0] == ["a"]
+    assert soon(lambda: service.connections == 3 and [len(kept) for kept in base._kept.values()] == [2])
 
 
 @pytest.mark.parametrize("name", ["chatgpt", "gemini"])
@@ -405,15 +631,31 @@ def test_a_connection_that_the_service_closed_is_replaced(name: str, service: Se
     provider = make(name, service)
     for _ in range(3):
         assert provider._ask_json("s", "t", LIST_FORMAT) == {"items": ["a"]}
-    assert (service.connections, len(service.requests)) == (3, 3)
+    assert len(service.requests) == 3 and service.connections >= 3
 
 
 def test_an_old_connection_is_not_used_again(service: Service, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(base, "KEEP_CONNECTION_SEC", 0.0)
     service.replies = [ITEMS]
     for _ in range(2):
-        make("gemini", service)._ask_json("s", "t", LIST_FORMAT)
-    assert service.connections == 2
+        make("chatgpt", service)._ask_json("s", "t", LIST_FORMAT)
+    assert soon(lambda: service.connections == 2)
+    base.connect_early(service.url)
+    assert [len(kept) for kept in base._kept.values()] == [1]  # The old one is closed and forgotten.
+
+
+@pytest.mark.parametrize(("provider", "connections"), [("lmstudio", 0), ("claude", 0), ("chatgpt", 1), ("gemini", 2)])
+def test_seadive_connects_when_the_user_begins_to_type(
+    provider: str, connections: int, service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for url in ("GEMINI_URL", "CHATGPT_URL"):
+        monkeypatch.setattr(f"hai.desktop.controller.{url}", f"{service.url}/v1")
+    ctrl = DesktopController(config_path=tmp_path / "d.json", sessions_dir=tmp_path / "s")
+    ctrl.save_config({"provider": provider})
+    assert ctrl.get_ready() == {"ok": True}
+    assert soon(lambda: service.connections == connections)
+    time.sleep(0.1)
+    assert service.connections == connections and not service.headers  # Nothing is sent.
 
 
 def _check_schema(schema: Any) -> None:
@@ -533,21 +775,53 @@ def test_the_models_that_are_offered(service: Service, monkeypatch: pytest.Monke
             cloud.list_cloud_models(provider, "k")
 
 
-def test_the_gemini_models_that_can_control_a_computer(
-    service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    names = (
-        "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-5-not-known-yet", "gemini-helium", "gemini-2.0-flash",
-        "gemini-live-1", "gemini-3.1-flash-image", "gemini-3.8-flash-tts", "gemini-embedding-2", "gemini-decision-2", "veo-4", "gemma-4",
-    )  # fmt: skip
-    service.replies = [(200, {"data": [{"id": f"models/{name}"} for name in names]})]
+GEMINI_NAMES = [
+    "gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash",
+    "gemini-3.8-flash-001", "gemini-4-argon", "gemini-4-hydrogen", "gemini-helium", "gemini-flash-latest", "gemini-flash-lite-latest",
+    "gemini-live-1", "gemini-3.1-flash-image", "gemini-3.8-flash-tts", "gemini-embedding-2", "gemini-decision-2", "veo-4", "gemma-4-26b",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("more", "retired", "added", "gone"),
+    [
+        ([], [], [], []),
+        ([], ["gemini-4-argon", "gemini-3.5-flash"], [], ["gemini-4-argon"]),
+        (["gemini-5-xenon", "gemini-5-flash"], [], ["gemini-5-flash", "gemini-5-xenon"], ["gemini-3.8-flash"]),  # Not known yet.
+        (["gemini-5-xenon-preview"], [], ["gemini-5-xenon-preview"], []),
+        (["gemini-5-xenon", "gemini-5-argon-preview"], [], ["gemini-5-xenon"], []),  # The preview is not ahead of the others.
+    ],
+)
+def test_the_gemini_models_worth_offering(more: list[str], retired: list[str], added: list[str], gone: list[str]) -> None:
+    usual = ["gemini-helium", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    offered = cloud.gemini_models([*GEMINI_NAMES, *more], retired)
+    assert sorted(offered) == sorted([*added, *(name for name in usual if name not in gone)]) and offered[0] == "gemini-helium"
+
+
+def test_the_settings_list_the_gemini_models(service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [("gemini-4-argon", "gemini-4-hydrogen"), ("gemini-3.8-flash", ""), ("gemini-helium", "")]
+    cells = "".join(
+        f"<tr>\n<td>\n\n`{name}`\n\n</td>\n<td>May 2026</td>\n<td>No date</td>\n<td>\n\n`{new}`\n\n</td>\n</tr>" for name, new in rows
+    )
+    service.retired = f"<table>\n<tr><th>Model</th><th>Release</th><th>Shutdown</th><th>Replacement</th></tr>{cells}</table>"
+    service.replies = [(200, {"data": [{"id": f"models/{name}"} for name in GEMINI_NAMES]})]
     monkeypatch.setattr(cloud, "GEMINI_URL", f"{service.url}/v1")
     monkeypatch.setattr("hai.desktop.controller._cloud_key", lambda provider: "k")
     ctrl = DesktopController(config_path=tmp_path / "d.json", sessions_dir=tmp_path / "s")
-    ctrl.save_config({"provider": "gemini"})
-    assert ctrl.test_connection()["models"] == [
-        "gemini-helium", "gemini-5-not-known-yet", "gemini-4-hydrogen", "gemini-3.8-flash",
-    ]  # fmt: skip
+    ctrl.save_config({"provider": "gemini", "model": "gemini-helium"})
+    offered = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert ctrl.test_connection() == {"ok": True, "models": offered, "error": None, "note": ""}
+    assert GeminiProvider._lites == ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+
+    service.retired = ""
+    assert ctrl.test_connection()["models"] == offered  # The table is read only once a day.
+    monkeypatch.setattr(cloud, "_retired", (-math.inf, frozenset()))
+    assert "gemini-4-argon" in ctrl.test_connection()["models"]  # Without it, the list is a bit longer.
+    monkeypatch.setattr(cloud, "GEMINI_RETIRED_URL", "http://127.0.0.1:x/")  # Not an OSError, like an answer that breaks off.
+    assert "gemini-4-argon" in ctrl.test_connection()["models"]
+
+    make("gemini", service, model="gemini-helium")._rest("gemini-helium", "is slow")
+    assert ctrl.test_connection()["note"] == "gemini-helium is slow, so a quicker model answers for now."
     service.replies = [(400, {"error": {"message": "Please pass a valid API key"}})]  # Google's answer to a wrong key.
     assert "did not accept your key" in ctrl.test_connection()["error"]
     with pytest.raises(ProviderError, match="Enter your Gemini key"):

@@ -7,7 +7,7 @@ import io
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from PIL import Image
@@ -24,21 +24,7 @@ from hai.driver.base import (
 )
 
 DEFAULT_GEMINI_COMPUTER_USE_MODEL = "gemini-4-hydrogen"
-# Google's list of models does not tell which ones can control a computer. Those made for something else cannot, nor
-# can those before Gemini 3; any other model is offered, so a new one shows up without an update of Seadive.
-_OTHER_PURPOSE = re.compile(r"live|image|banana|omni|tts|audio|transcribe|translate|embedding|decision|robotics|computer-use|veo|lyria")
 _CANNOT_CONTROL = re.compile(r"computer.?use.{0,80}\bnot\b.{0,20}(enabled|supported|available)|not support.{0,80}computer.?use", re.I | re.S)
-
-
-def models_for_control(names: Iterable[str]) -> list[str]:
-    """The Gemini models among these that may be able to control a computer, newest first."""
-
-    def _version(name: str) -> float:
-        found = re.match(r"gemini-(\d+(?:\.\d+)?)(?:-|$)", name)
-        return float(found[1]) if found else math.inf  # Some new ones have a name only, such as gemini-helium.
-
-    fitting = {name for name in names if name.startswith("gemini-") and not _OTHER_PURPOSE.search(name) and _version(name) >= 3}
-    return sorted(fitting, key=lambda name: (-_version(name), name))
 
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are controlling a real desktop computer via normalized [0, 1000] coordinates "

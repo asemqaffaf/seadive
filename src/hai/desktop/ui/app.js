@@ -102,7 +102,8 @@
   function fillModels(models, chosen) {
     const sel = $("model-select");
     const names = [...new Set([...(models || []), chosen].filter(Boolean))];
-    sel.replaceChildren(new Option("Automatic", ""), ...names.map((name) => new Option(name, name)));
+    const automatic = $("provider-select").value === "gemini" ? "Automatic (fastest)" : "Automatic";
+    sel.replaceChildren(new Option(automatic, ""), ...names.map((name) => new Option(name, name)));
     sel.value = chosen || "";
   }
 
@@ -173,7 +174,7 @@
       if (!res.ok) return connectionNote(res.error || "Can't reach the server.", "err");
       const models = res.models || [];
       fillModels(models, $("model-select").value);
-      connectionNote(models.length ? "Connected" : CLOUD[provider] ? "This key has no model that Seadive can use." : "No model is loaded in LM Studio.", models.length ? "ok" : "err");
+      connectionNote(models.length ? res.note || "Connected" : CLOUD[provider] ? "This key has no model that Seadive can use." : "No model is loaded in LM Studio.", models.length ? "ok" : "err");
     } catch (err) {
       connectionNote(String(err), "err");
     }
@@ -518,9 +519,13 @@
   function wire() {
     wireDrag();
     $("hud-chat-form").addEventListener("submit", send);
+    let readyAt = 0;
     $("hud-chat-input").addEventListener("input", () => {
       voiceFilledInput = false;
       updateButtons();
+      if (!api() || Date.now() - readyAt < 15000) return;
+      readyAt = Date.now();
+      api().get_ready(); // Connects now, so that the first answer comes sooner.
     });
     $("hud-feedback").addEventListener("click", () => {
       showBarError("");

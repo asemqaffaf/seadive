@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 
-from hai.agent.loop import NO_EFFECT_CLICK_ERROR, AgentLoop, AgentTurnResult, StepOutcome, aim_at_label, page_changed
+from hai.agent import loop as loop_module
+from hai.agent.loop import NO_EFFECT_CLICK_ERROR, AgentLoop, AgentTurnResult, StepOutcome, aim_at_label, page_changed, shows_much
 from hai.agent.providers.openai_compat import OpenAICompatibleProvider
 from hai.desktop import controller as controller_module
 from hai.desktop.controller import DesktopController, DesktopWindowHooks, pointer_label
@@ -82,6 +83,96 @@ def _run(driver: MockDriver, provider: Any, **kwargs: Any) -> Any:
 def test_page_changed_ignores_a_spinner() -> None:
     assert not page_changed(_frame("old"), _frame("old", spinner=8))
     assert page_changed(_frame("old"), _frame("new"))
+
+
+def _page(kind: str, number: int = 0) -> ScreenFrame:
+    img = Image.new("RGB", (640, 400), "white")
+    draw = ImageDraw.Draw(img)
+    for y in range(40, 380, 12):
+        if kind == "boxes":
+            draw.rectangle((60, y, 500, y + 7), fill=(232, 232, 232))
+        else:
+            draw.text((20 + 13 * number, y), f"{kind} page with many words in every line " * 3, fill="black")
+    return encode_image_to_frame(img, native_width=640, native_height=400, max_width=640)
+
+
+OLD, BOXES, NEW = _page("old"), _page("boxes"), _page("new")
+
+
+class _Clock:
+    """Time passes only while Seadive sleeps or takes a screenshot."""
+
+    now = 0.0
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _Loads(MockDriver):
+    """A browser: what it shows, by the seconds since Enter was pressed."""
+
+    def __init__(self, clock: _Clock, shows: list[tuple[float, str, ScreenFrame | None]]) -> None:
+        super().__init__()
+        self.clock, self.shows, self.entered = clock, shows, 0.0
+        self.shots = 0
+
+    def get_frontmost_app(self) -> tuple[int | None, str | None]:
+        return (7, "Safari")
+
+    def _now(self) -> tuple[str, ScreenFrame | None]:
+        since = self.clock.now - self.entered if self.entered else -1.0
+        return next(((title, page) for start, title, page in reversed(self.shows) if since >= start), ("Old", OLD))
+
+    def get_window_title(self) -> str | None:
+        return self._now()[0]
+
+    def press_key(self, key: str) -> None:
+        super().press_key(key)
+        self.entered = self.clock.now
+
+    def screenshot(self, max_width: int = 1280, quality: int = 80) -> ScreenFrame:
+        self.clock.now += 0.2
+        self.shots += 1
+        return self._now()[1] or _page("video", self.shots % 7)
+
+
+@pytest.mark.parametrize(
+    ("shows", "earliest", "latest", "seen"),
+    [
+        ([(0.4, "New", NEW)], 0.7, 1.3, NEW),
+        ([(0.4, "New", BOXES), (1.3, "New", NEW)], 1.6, 2.1, NEW),  # Pale boxes stand still too, but say nothing.
+        ([(0.4, "New", OLD), (1.0, "New", NEW)], 1.3, 2.0, NEW),  # The old page can stay in view for a while.
+        ([(0.4, "New", None)], 2.0, 2.5, None),  # A video never stands still.
+        ([(0.4, "Old", NEW)], 2.0, 2.5, NEW),  # Without a new title, it could still be the old page.
+    ],
+)
+def test_a_website_is_read_as_soon_as_it_is_there(
+    shows: list[tuple[float, str, ScreenFrame | None]], earliest: float, latest: float, seen: ScreenFrame | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    clock.now = 100.0
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: clock.now)
+    driver, provider = _Loads(clock, shows), OpenAICompatibleProvider(model="m")
+    provider.front_app_fn = lambda: "Safari"
+    turns = [provider._expand_shorthand("open_website", {"site": "example.com"})]
+    asked: list[tuple[float, ScreenFrame]] = []
+
+    class _Script:
+        def next_turn(self, *, latest_frame: ScreenFrame, **_: Any) -> AgentTurnResult:
+            asked.append((clock.now - driver.entered, latest_frame))
+            return AgentTurnResult(actions=turns.pop()) if turns else AgentTurnResult(done=True)
+
+    AgentLoop(
+        driver=driver, provider=_Script(), safety_gate=SafetyGate(policy=SafetyPolicy(mode="super-access")),
+        settle_delay_sec=0.0, sleep_fn=clock.sleep,
+    ).run("open example.com")  # fmt: skip
+    assert len(asked) == 2 and earliest <= asked[1][0] <= latest
+    assert seen is None or asked[1][1] is seen
+
+
+def test_pale_boxes_are_not_a_page() -> None:
+    assert shows_much(OLD) and shows_much(NEW) and page_changed(OLD, NEW)
+    assert not shows_much(BOXES) and not shows_much(_frame("new"))
 
 
 @pytest.mark.parametrize("loads_after", [7, 9])

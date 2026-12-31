@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import itertools
 import json
@@ -12,17 +13,18 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+import urllib.request
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from PIL import Image
 
 from hai.agent.loop import AgentTurnResult, ModelFormatError, ProviderError
-from hai.agent.providers.gemini import models_for_control
 from hai.agent.providers.openai_compat import (
     OpenAICompatibleProvider,
     _extract_json_object,
     _http_json,
+    _in_background,
     _reply_text,
     _RequestDeadlineState,
     connect_early,
@@ -37,9 +39,14 @@ CHATGPT_URL = "https://api.openai.com/v1"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 # Google points these names at its newest models. The first is the one it makes for speed.
 GEMINI_MODELS = ("gemini-flash-lite-latest", "gemini-flash-latest")
-# How long one Gemini model may take before a second one is asked as well, by how much it thinks.
+# Google's list of models does not say which ones it retires, but this page has a table of them.
+GEMINI_RETIRED_URL = "https://aistudio.google.com/docs/deprecations.md"
+# How long the Gemini model that the user chose may take, by how much it thinks. A quick one is asked at the same time,
+# and its answer counts after that. Without a choice, two quick ones are asked, and one more if they take that long.
 PATIENCE_SEC = {"minimal": 3.0, "low": 10.0, "medium": 20.0, "high": 40.0, "xhigh": 90.0}
-BUSY_SEC = 60.0  # How long a model that was busy is not the first one to be asked.
+# How long a model that was busy or slow is asked last: this long at first, and twice as long each time it happens again.
+REST_SEC, MAX_REST_SEC, HOUR, DAY = 60.0, 1800.0, 3600.0, 86_400.0
+ALL_BUSY_SEC = 1.0  # The pause after every model was busy.
 MAX_TOKENS = 16_000  # Includes what the model thinks.
 CLAUDE_MAX_EDGE, CLAUDE_MAX_IMAGE_TOKENS = 2576, 4784  # Claude makes larger pictures smaller.
 # These can hand a request that a safety check declined by mistake to another Claude model.
@@ -147,6 +154,7 @@ class CloudProvider(OpenAICompatibleProvider):
     service = ""
     default_model = ""
     in_pixels = True  # Whether the model gives positions in pixels of the screenshot, and not from 0 to 1000.
+    connections = 1  # How many requests run at the same time.
 
     def __init__(self, *, model: str | None = None, effort: str = "low", api_key: str | None = None, base_url: str, **options: Any) -> None:
         # "" and not None: a key that is missing must never be replaced by the one for a local server.
@@ -201,7 +209,7 @@ class CloudProvider(OpenAICompatibleProvider):
     def get_ready(self) -> None:
         """Connect before the first request is known, which saves the time for that."""
         if self.keep_open and self.api_key:
-            connect_early(self.base_url)
+            connect_early(self.base_url, self.connections)
 
     def _need_key(self) -> None:
         if not self.api_key:
@@ -267,15 +275,36 @@ class ChatGPTProvider(CloudProvider):
         return self._read(resp)
 
 
+# "Quota exceeded for metric: …free_tier_requests, limit: 0": the account has to pay for this model.
+_NOT_FREE = re.compile(r"\blimit: 0\b")
+
+
+def _why_not(status: int, body: str) -> tuple[str, float]:
+    """Why a Gemini model did not answer, and how long at least it is no use to ask it again."""
+    if status == 404:
+        return "is not available to your account", DAY
+    if status != 429:
+        return f"is overloaded (error {status})" if status else "cannot be reached", 0.0
+    if _NOT_FREE.search(body):
+        return "is not free, and your Google account has no billing", DAY
+    if "PerDay" in body:
+        return "has reached its limit for today", HOUR
+    wait = re.search(r'"retryDelay":\s*"([\d.]+)s"', body)
+    return "gets too many requests", float(wait[1]) if wait else 0.0
+
+
 class GeminiProvider(CloudProvider):
-    """Gemini, without the long waits: if a model is busy or slow, the next one is asked too, and the first answer counts."""
+    """Gemini, without the long waits: how soon a model answers changes from minute to minute, so several take turns."""
 
     service = "Gemini"
     default_model = GEMINI_MODELS[0]
     in_pixels = False
-    keep_open = asks_ahead = True
+    keep_open = asks_ahead = joins_questions = True
+    connections = 2
     # Learned from Google's answers, and true for all tasks.
-    _busy_until: dict[str, float] = {}
+    _lites = ("", GEMINI_MODELS[1])  # The model that GEMINI_MODELS[0] stands for, and the one to ask if that is slow.
+    _listed_at = -math.inf
+    _rests: dict[str, tuple[float, float, str]] = {}  # Until when a model is asked last, how long that is, and why.
     _refused: set[tuple[str, str]] = set()  # An effort or a schema that a model does not accept.
 
     def __init__(self, *, base_url: str = GEMINI_URL, effort: str = "minimal", **options: Any) -> None:
@@ -299,50 +328,140 @@ class GeminiProvider(CloudProvider):
         ways = itertools.product(dict.fromkeys((schema, "")), dict.fromkeys((self.effort, nearest)))
         return [(effort, form) for form, effort in ways if not self._refused & {(model, effort), (model, form)}]
 
+    def get_ready(self) -> None:
+        if self.api_key and time.monotonic() - self._listed_at > DAY:
+            with contextlib.suppress(ProviderError):
+                self.learn_models(_gemini_names(self.api_key, 10.0, self.base_url))
+        super().get_ready()
+
+    @classmethod
+    def learn_models(cls, names: Iterable[str]) -> None:
+        """Find the two quickest models. They have separate queues at Google, and seldom are both of them long."""
+        lites = [name for _, kind, draft, name in _gemini_kinds(names) if "lite" in kind and not draft]
+        newest, second = (*lites, "", "")[:2]
+        cls._lites, cls._listed_at = (newest, second or GEMINI_MODELS[1]), time.monotonic()
+
+    @classmethod
+    def note_about(cls, model: str) -> str:
+        """Why a model that the user chose is not the one that answers now, or nothing."""
+        until, _, why = cls._rests.get(model, (0.0, 0.0, ""))
+        return f"{model} {why}, so a quicker model answers for now." if model and until > time.monotonic() else ""
+
+    def _line(self) -> list[str]:
+        """The models to ask, best first."""
+        newest, second = self._lites
+        names = dict.fromkeys((str(self.model), newest if self.model == newest else GEMINI_MODELS[0], second, GEMINI_MODELS[1]))
+        return sorted(names, key=lambda name: self._rests.get(name, (0.0,))[0] > time.monotonic())
+
+    def _rest(self, model: str, why: str, at_least: float = 0.0) -> None:
+        """Ask a model last for a while."""
+        until, pause, _ = self._rests.get(model, (0.0, REST_SEC / 2, ""))
+        if until > time.monotonic() and not at_least:
+            return  # Another question found it out as well.
+        pause = max(at_least, min(2 * pause, MAX_REST_SEC))
+        self._rests[model] = time.monotonic() + pause, pause, why
+        self._log(f"{model} {why}")
+
+    @staticmethod
+    def _log(text: str) -> None:
+        print(f"[Seadive] {time.strftime('%H:%M:%S')} {text}", file=sys.stderr, flush=True)
+
     def _post_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         self._need_key()
         question = threading.Event()  # Set as soon as there is an answer.
+        started = time.monotonic()
         try:
-            return self._read(self._race(payload, question))
+            model, answer = self._race(payload, question)
         finally:
             self._drop(question)
+            if not self._cancelled:  # Dropping the slower request closed its connection, and a new one can take a second.
+                threading.Thread(target=connect_early, args=(self.base_url, self.connections), name="hai-connect", daemon=True).start()
+        about = payload["response_format"]["json_schema"]["name"] if "response_format" in payload else "question"
+        self._log(f"{about}: {time.monotonic() - started:.1f} s, {model}")
+        return self._read(answer)
 
-    def _race(self, payload: Mapping[str, Any], question: threading.Event) -> dict[str, Any]:
+    def _race(self, payload: Mapping[str, Any], question: threading.Event) -> tuple[str, dict[str, Any]]:
+        """The first answer counts, but the model that the user chose gets a moment to be the first."""
         request = self._payload(payload)
-        longer = max(0, payload.get("max_tokens", 0) - self.max_tokens) / 200  # A whole text takes its time.
-        deadline = time.monotonic() + min(self.timeout_sec, 10 * PATIENCE_SEC[self.effort] + longer)
-        models = list(dict.fromkeys([str(self.model), *GEMINI_MODELS]))
-        models.sort(key=lambda name: self._busy_until.get(name, 0.0) > time.monotonic())
-        to_ask, asked = models * 3, []
-        answers: queue.SimpleQueue[tuple[str, dict[str, Any] | ProviderError]] = queue.SimpleQueue()
+        patience = PATIENCE_SEC[self.effort] + max(0, payload.get("max_tokens", 0) - self.max_tokens) / 1000  # A text takes its time.
+        started = last_try = time.monotonic()
+        deadline = started + min(self.timeout_sec, 10 * patience)
+        chosen = str(self.model) if self._line()[0] == self.model and not self._is_quick(self.model) else ""
+        tried: list[str] = []
+        hopeless: set[str] = set()  # These will not answer soon.
+        running: dict[int, tuple[str, float]] = {}  # Which model works on which try, and since when.
+        spare: tuple[str, dict[str, Any]] | None = None  # The answer of a quick model, while the chosen one still has time.
+        next_at: float | None = None  # When to ask one more model, if an error decides it.
+        refused = False
+        answers: queue.SimpleQueue[tuple[int, dict[str, Any] | ProviderError]] = queue.SimpleQueue()
         problem = ProviderError("Gemini did not answer. Try again in a moment.")
-        while (to_ask or asked) and (left := deadline - time.monotonic()) > 0:
-            if to_ask:
-                asked.append(to_ask.pop(0))
-                threading.Thread(target=self._ask, args=(asked[-1], request, question, answers), name="hai-gemini", daemon=True).start()
-            patience = PATIENCE_SEC[self._ways(asked[-1], "")[0][0]] + longer
+        while (now := time.monotonic()) < deadline:
+            chosen_runs = any(name == chosen for name, _ in running.values())
+            if spare and (not chosen_runs or now >= started + patience):
+                if chosen_runs:
+                    self._rest(chosen, "is slow")
+                return spare
+            line = [name for name in self._line() if name not in hopeless]
+            following = min(line, key=tried.count, default="")
+            if spare or refused or tried.count(following) == 3:
+                following = ""
+            if not following and not running:
+                break
+            wake = started + patience if spare else deadline
+            if following:
+                wake = last_try + self._head_start(following, len(tried), patience) if next_at is None else next_at
+                if now >= wake:
+                    asked = len(tried), following, request, question, answers
+                    threading.Thread(target=self._ask, args=asked, name="hai-gemini", daemon=True).start()
+                    running[len(tried)] = following, now
+                    tried.append(following)
+                    last_try, next_at = now, None
+                    continue
+                if not self._lites[0]:
+                    wake = min(wake, now + 0.2)  # The list of models is still on its way, so look again who is next.
             try:
-                model, answer = answers.get(timeout=min(left, patience) if to_ask else left)
+                number, answer = answers.get(timeout=max(0.0, min(wake, deadline) - now))
             except queue.Empty:
-                self._note_busy(asked[-1], "is slow")
                 continue
-            asked.remove(model)
+            model, since = running.pop(number)
             if self._cancelled:
                 raise ProviderError("The request was stopped.")
             if isinstance(answer, dict):
-                self._busy_until.pop(model, None)
-                return answer
+                self._rests.pop(model, None)
+                for other, earlier in running.values():
+                    if other not in (chosen, model) and since - earlier > patience / 4:
+                        self._rest(other, "is slow")
+                if not chosen_runs or model == chosen:
+                    return model, answer
+                spare = model, answer
+                continue
             status, body = _refusal(answer)
             problem = self._problem(status, body) if status else ProviderError("Gemini cannot be reached. Check your internet connection.")
-            if status in (0, 408, 409, 429) or status >= 500 or (status == 404 and model in GEMINI_MODELS):
-                self._note_busy(model, f"is busy (error {status})" if status else "cannot be reached")
-                if to_ask and len(to_ask) % len(models) == 0 and not asked:
-                    time.sleep(1.0)  # All of them were busy just now.
+            if status in (0, 404, 408, 409, 429) or status >= 500:
+                why, at_least = _why_not(status, body)
+                self._rest(model, why, at_least)
+                if at_least >= HOUR:
+                    hopeless.add(model)
+                if all(name == chosen for name, _ in running.values()):  # Else another quick one is thinking already.
+                    all_busy = not running and len({tried.count(name) for name in line}) == 1
+                    next_at = time.monotonic() + (ALL_BUSY_SEC if all_busy else 0.0)
             else:
-                to_ask.clear()  # Asking again does not help.
+                refused = True  # Asking again does not help.
         raise problem
 
-    def _ask(self, model: str, request: dict[str, Any], question: threading.Event, answers: queue.SimpleQueue[Any]) -> None:
+    def _is_quick(self, model: str | None) -> bool:
+        return model in (GEMINI_MODELS[0], *self._lites) and model != GEMINI_MODELS[1]
+
+    def _head_start(self, model: str, tries: int, patience: float) -> float:
+        """How long the others may think before this model is asked as well."""
+        if not tries:
+            return 0.0
+        if not self._is_quick(model):
+            return patience  # It is bigger, and seldom the first.
+        # Two start together, because which of them is quicker is luck.
+        return 0.0 if tries == 1 and self._rests.get(model, (0.0,))[0] <= time.monotonic() else patience / 2
+
+    def _ask(self, number: int, model: str, request: dict[str, Any], question: threading.Event, answers: queue.SimpleQueue[Any]) -> None:
         self._thread.question = question
         schema = json.dumps(request["response_format"]) if "response_format" in request else ""
         answer: Any = None
@@ -358,13 +477,11 @@ class GeminiProvider(CloudProvider):
                 status, body = _refusal(answer)
                 if status != 400 or _about_the_key(body):
                     break
-        answers.put((model, answer))
-
-    def _note_busy(self, model: str, why: str) -> None:
-        self._busy_until[model] = time.monotonic() + BUSY_SEC
-        print(f"[Seadive] {time.strftime('%H:%M:%S')} {model} {why}", file=sys.stderr, flush=True)
+        answers.put((number, answer))
 
     def _problem(self, status: int, message: str) -> ProviderError:
+        if status == 429 and _NOT_FREE.search(message):
+            return ProviderError("Google does not offer this model for free. Choose another one in the settings, or turn on billing at Google.")
         if status == 429 and "PerDay" in message:
             return ProviderError("You have used up what Google allows you for today. Choose another model in the settings or try again tomorrow.")
         message = _said(message)
@@ -504,11 +621,67 @@ def _can_run_hai(model: Any) -> bool:
     return bool(can and can.image_input.supported and can.structured_outputs.supported and can.effort.supported)
 
 
+def _gemini_names(api_key: str, timeout_sec: float, base_url: str) -> list[str]:
+    ask = functools.partial(_http_json, keep_open=True)
+    names = list_openai_compatible_models(base_url, api_key=api_key, timeout_sec=timeout_sec, http_fn=ask)
+    return [name.removeprefix("models/") for name in names]
+
+
+# Models made for something else cannot control a computer, nor can those before Gemini 3. Any other one is offered, so a
+# new one shows up without an update of Seadive.
+_OTHER_PURPOSE = re.compile(r"live|image|banana|omni|tts|audio|transcribe|translate|embedding|decision|robotics|computer-use")
+_GEMINI_NAME = re.compile(r"gemini-(?:(?P<version>\d+(?:\.\d+)?)-)?(?P<kind>[a-z][a-z0-9-]*?)(?P<draft>-(?:preview|exp|\d{3,})\b.*)?")
+
+
+def _gemini_kinds(names: Iterable[str]) -> list[tuple[float, str, bool, str]]:
+    """The version, the kind, whether it is a preview, and the name of all models for general use, newest first."""
+    found = []
+    for name in names:
+        match = _GEMINI_NAME.fullmatch(name)
+        if match and not _OTHER_PURPOSE.search(name) and not name.endswith("-latest"):
+            found.append((float(match["version"] or math.inf), match["kind"], bool(match["draft"]), name))  # "gemini-helium" has no version.
+    return sorted(found, key=lambda model: (-model[0], model[1], len(model[3])))
+
+
+def gemini_models(names: Iterable[str], retired: Collection[str] = ()) -> list[str]:
+    """The models worth offering, newest first: only the newest of each kind, and none that Google replaces."""
+    newest: dict[tuple[str, bool], tuple[float, str]] = {}
+    for version, kind, draft, name in _gemini_kinds(names):
+        if version >= 3 and name not in retired:
+            newest.setdefault((kind, draft), (version, name))
+    # A preview is worth a look only as long as it is ahead of the finished models.
+    ready = max((version for (_, draft), (version, _) in newest.items() if not draft and version < math.inf), default=0.0)
+    return [name for (_, draft), (version, name) in newest.items() if not draft or version > ready]
+
+
+_retired: tuple[float, frozenset[str]] = (-math.inf, frozenset())  # When Google's table was read, and what it said.
+
+
+def _retired_gemini_models() -> frozenset[str]:
+    """The models for which Google recommends another one."""
+    global _retired
+    if time.monotonic() - _retired[0] < DAY:
+        return _retired[1]
+    request = urllib.request.Request(GEMINI_RETIRED_URL, headers={"User-Agent": "Seadive"})
+    with urllib.request.urlopen(request, timeout=3.0) as reply:
+        page = reply.read(1_000_000).decode("utf-8", "replace")
+    found = set()
+    for row in re.findall(r"<tr\b.*?</tr>", page, re.S):
+        cells = re.findall(r"<t[dh]\b.*?</t[dh]>", row, re.S)  # Model, release, end, replacement
+        name = re.search(r"\bgemini-[a-z0-9.-]*[a-z0-9]", cells[0]) if len(cells) == 4 else None
+        if name and "gemini-" in cells[3]:
+            found.add(name[0])
+    if found:
+        _retired = time.monotonic(), frozenset(found)
+    return frozenset(found)
+
+
 def _list_gemini_models(api_key: str | None, timeout_sec: float) -> list[str]:
     if not api_key:
         raise ProviderError("Enter your Gemini key in the settings.")
+    retired = _in_background(_retired_gemini_models)
     try:
-        names = list_openai_compatible_models(GEMINI_URL, api_key=api_key, timeout_sec=timeout_sec, http_fn=_http_json)
+        names = _gemini_names(api_key, timeout_sec, GEMINI_URL)
     except ProviderError as exc:
         status = re.search(r"HTTP (\d{3})", str(exc))
         if status is None:
@@ -516,7 +689,11 @@ def _list_gemini_models(api_key: str | None, timeout_sec: float) -> list[str]:
         if status[1] in ("400", "401", "403"):  # Google answers 400 to a wrong key.
             raise ProviderError("Gemini did not accept your key. Check it in the settings.") from None
         raise ProviderError(f"Gemini did not list its models (error {status[1]}). Try again in a moment.") from None
-    return models_for_control(name.removeprefix("models/") for name in names)
+    GeminiProvider.learn_models(names)
+    try:
+        return gemini_models(names, retired.result(3.0)) or gemini_models(names)
+    except Exception:  # Without Google's table, the list is only a bit longer.
+        return gemini_models(names)
 
 
 def list_cloud_models(provider: str, api_key: str | None, timeout_sec: float = 10.0) -> list[str]:

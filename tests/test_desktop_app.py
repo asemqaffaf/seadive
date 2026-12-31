@@ -417,6 +417,7 @@ def test_ui_bundle_is_offline_and_xss_safe_and_bridge_allowlisted(tmp_path: Path
         "drag_window",
         "fit_chat",
         "get_bootstrap",
+        "get_ready",
         "get_state",
         "minimize_bar",
         "open_audit_folder",

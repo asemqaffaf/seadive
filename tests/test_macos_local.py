@@ -209,3 +209,10 @@ def test_macos_driver_drag_scroll_type_hotkey_and_release() -> None:
     driver.type_text("A" * 15 + "😀" + "B")
     chunks = [e.unicode_text for e in fake_q.posted if e.unicode_text is not None and e.payload.get("is_down")]
     assert chunks == ["A" * 15, "😀B"]
+
+    # A web address goes to a browser, which takes whole blocks. Other short texts go letter by letter.
+    for text, count in (("https://www.google.com/search?q=lamp", 3), ("12*34=", 6)):
+        fake_q.posted.clear()
+        driver.type_text(text)
+        chunks = [e.unicode_text for e in fake_q.posted if e.unicode_text is not None and e.payload.get("is_down")]
+        assert "".join(chunks) == text and len(chunks) == count

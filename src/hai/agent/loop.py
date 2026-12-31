@@ -113,6 +113,17 @@ def looks_blank(frame: ScreenFrame) -> bool:
     return light - dark <= 12
 
 
+def shows_much(frame: ScreenFrame) -> bool:
+    """Whether the middle of the screen is full of texts or pictures, and not of the pale boxes that stand for them."""
+    try:
+        image = Image.open(io.BytesIO(frame.image_bytes)).convert("L").resize((640, 400))
+    except Exception:
+        return False
+    edges = ImageChops.difference(image, ImageChops.offset(image, 1, 0)).point(lambda value: 255 if value > 40 else 0)
+    cells = edges.crop((100, 80, 600, 340)).reduce(PAGE_CELL_PX).tobytes()
+    return sum(1 for value in cells if value) >= 0.2 * len(cells)
+
+
 def _plain_words(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.lower()))
 
@@ -597,6 +608,27 @@ class AgentLoop:
             latest = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
         return latest
 
+    def _wait_until_loaded(self, before: ScreenFrame, title_before: str, seconds: float, check: Callable[[], None]) -> ScreenFrame | None:
+        """Wait for a web page until it is there and stands still, but at most `seconds`. Returns the last screenshot."""
+        deadline = time.monotonic() + seconds
+        latest, still = before, 0
+        for pause in (0.3, *[0.05] * 20):
+            check()
+            self._sleep_cancellable(min(pause, seconds))
+            try:
+                newer = self.driver.screenshot(max_width=self.max_width, quality=self.jpeg_quality)
+                title = self.driver.get_window_title()  # type: ignore[attr-defined]  # A browser shows the title of the page there.
+            except Exception:
+                return None  # The caller takes the next one, and reports it if that fails too.
+            # The old page often stays in view until the new one can be shown, and then come pale boxes.
+            is_new = title not in (None, "", title_before) and page_changed(before, newer) and shows_much(newer)
+            still = still + 1 if is_new and not page_changed(latest, newer) else 0
+            latest = newer
+            if still == 2 or time.monotonic() >= deadline:
+                break
+        check()
+        return latest
+
     def _wait_while_blank(self, latest: ScreenFrame) -> ScreenFrame:
         """A page that is still empty tells the model nothing, so give it a moment to load."""
         waited = 0.0
@@ -702,6 +734,7 @@ class AgentLoop:
         last_click_frames: tuple[ScreenFrame, ScreenFrame] | None = None
         unopened: tuple[str, str] | None = None  # (open_app or open_website, name)
         front_before_open: tuple[int | None, str | None] = (None, None)
+        title_before_open: str | None = None
         expected_cursor: list[tuple[float, float] | None] = [None]
 
         def _pull_steering(turn: int) -> list[str]:
@@ -817,6 +850,8 @@ class AgentLoop:
                     aborted_reason = f"startup focus check failed: {initial_reason}"
                     latest_frame = None
                 else:
+                    if callable(think_ahead := getattr(self.provider, "think_ahead", None)):
+                        think_ahead(goal)
                     try:
                         latest_frame = self.driver.screenshot(
                             max_width=self.max_width, quality=self.jpeg_quality
@@ -1375,6 +1410,9 @@ class AgentLoop:
                         self._emit("action_started", turn=turn_index, action=action)
                         if action.raw_name in SHORTHAND_ACTIONS and action.kind in ("hotkey", "open"):
                             front_before_open = self._front_app()
+                            get_title = getattr(self.driver, "get_window_title", None)
+                            # A browser that was not in front may show an old page first, so that one gets its full time.
+                            title_before_open = get_title() if action.kind == "hotkey" and callable(get_title) else None
 
                         try:
                             if not is_dry_run and (action.kind in TARGET_PINNED_ACTION_KINDS or action.kind == "open"):
@@ -1436,6 +1474,10 @@ class AgentLoop:
                                             raise SafetyAbortError("paused: human mouse takeover detected")
 
                                     focus_verifier = _takeover_aware_verifier
+                                page_frame: ScreenFrame | None = None
+                                if title_before_open and action.kind == "wait" and action.raw_name == "open_website":
+                                    page_frame = self._wait_until_loaded(latest_frame, title_before_open, min(action.seconds, max_wait), focus_verifier)
+                                    max_wait = max_wait if page_frame is None else 0.0
                                 maybe_frame = dispatch_action(
                                     self.driver,
                                     action,
@@ -1502,7 +1544,7 @@ class AgentLoop:
                             try:
                                 if action.kind != "wait" and self.settle_delay_sec > 0:
                                     self._sleep_cancellable(self.settle_delay_sec)
-                                latest_frame = self.driver.screenshot(
+                                latest_frame = page_frame or self.driver.screenshot(
                                     max_width=self.max_width, quality=self.jpeg_quality
                                 )
                                 needs_fresh_frame = False

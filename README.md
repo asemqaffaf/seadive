@@ -34,7 +34,7 @@ Press ⌘⇧Space to open the bar. Press Esc twice, or move the mouse, to stop S
 
 Choose it in the settings under *More → Runs on* and paste a key. *Get a key* opens the right page. The services charge for each request, and a Claude or ChatGPT plan does not include this. A local model is free and needs no key.
 
-If the Gemini model you chose is busy or slow, Seadive also asks Google's fastest ones and takes the first answer.
+With Gemini, *Automatic* is the fastest choice: Seadive asks Google's two quickest models at the same time and takes the first answer. Each question therefore counts toward the limits of both. If you choose another model and it is busy or slow, a quick one answers instead.
 
 ## Privacy
 

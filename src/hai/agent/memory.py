@@ -61,6 +61,14 @@ def points_here(message: str) -> bool:
     return _POINTS_HERE.search(message) is not None
 
 
+_MEANS_RESULT = re.compile(r"\b(?:it|its|they|them|their|that|those|he|him|his|she|her|ones?)\b", re.I)
+
+
+def means_result(message: str) -> bool:
+    """Whether the message is about something that was mentioned before, e.g. "how much is it?"."""
+    return _MEANS_RESULT.search(message) is not None
+
+
 _SMALL_WORDS = frozenset("add and for from how into make much new open put some that the then with write".split())
 
 
